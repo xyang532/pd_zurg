@@ -8,7 +8,8 @@ import threading
 import time
 
 BINARY = '/usr/local/bin/streamgw'
-RESTART_DELAY = 3
+RESTART_DELAY = 3      # 起来不到 1 分钟又退出:多半是配置有问题,慢点重试
+QUICK_RESTART = 0.2    # 跑得好好的突然退出:马上拉起,正在播的片少受影响
 
 
 def start(zurg_port, logger, handler_factory):
@@ -31,7 +32,9 @@ def start(zurg_port, logger, handler_factory):
 
 def _supervise(logger, handler_factory):
     while True:
+        started = time.monotonic()
         process = handler_factory(logger).start_process('streamgw', '/', [BINARY])
         code = process.wait() if process else '启动失败'
-        logger.error(f"streamgw 退出({code}),{RESTART_DELAY} 秒后重启")
-        time.sleep(RESTART_DELAY)
+        delay = QUICK_RESTART if time.monotonic() - started > 60 else RESTART_DELAY
+        logger.error(f"streamgw 退出({code}),{delay} 秒后重启")
+        time.sleep(delay)

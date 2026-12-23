@@ -496,3 +496,12 @@ func TestDeadFileAnswersQuicklyOnRepeat(t *testing.T) {
 	f.set(func() { f.api = nil })
 	mustRead(t, f, s, 0, 99)
 }
+
+func TestSlowHomeNetworkDoesNotKeepHopping(t *testing.T) {
+	f, g, s := setup(t)
+	f.set(func() { f.body = func(_ string, _ int, r io.Reader) io.Reader { return slow{r} } })
+	mustRead(t, f, s, 0, 199999)
+	if n := g.resumes.Load(); n != maxSlowSwaps {
+		t.Fatalf("到处都慢时应只换 %d 次,实际 %d", maxSlowSwaps, n)
+	}
+}

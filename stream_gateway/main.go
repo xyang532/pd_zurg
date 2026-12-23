@@ -29,7 +29,8 @@ import (
 
 var (
 	errBlocked = errors.New("版权封禁(451)") // 唯一不值得重试的情况;同样不保存,下次请求会重新问
-	errStalled = errors.New("服务器停滞或过慢")
+	errStalled = errors.New("服务器停滞")
+	errSlow    = errors.New("服务器过慢")
 )
 
 type Gateway struct {
@@ -45,7 +46,7 @@ type Gateway struct {
 	stallTO  time.Duration // 多久没有新数据就换服务器
 	badFor   time.Duration // 出问题的服务器避开多久
 	tiredFor time.Duration
-	minRate  float64 // 字节/秒;只计等上游的时间,低于它算过慢
+	minRate  float64 // 字节/秒;只计等上游的时间,低于它算过慢(1080p 原盘约需 4.4 MB/s)
 	rateWin  time.Duration
 
 	mu       sync.Mutex
@@ -516,6 +517,9 @@ func (s *sizeProbe) Header() http.Header         { return s.h }
 func (s *sizeProbe) Write(b []byte) (int, error) { return len(b), nil }
 func (s *sizeProbe) WriteHeader(int)             {}
 
+// 一次请求最多因为慢换几次服务器;换了还慢多半是家里的网慢,再换只会添乱。
+const maxSlowSwaps = 2
+
 func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string, cands []entry) {
 	size := cands[0].size
 	a, b, partial, ok := parseRange(r.Header.Get("Range"), size)
@@ -524,7 +528,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	ctx, pos, sent := r.Context(), a, false
+	ctx, pos, sent, slow := r.Context(), a, false, 0
 	buf := make([]byte, 256<<10)
 	deadline := time.Now().Add(g.budget)
 	g.mu.Lock()
@@ -569,7 +573,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 			}
 			sent = true
 		}
-		n, upErr, downErr := g.pump(w, s, buf, b-pos+1)
+		n, upErr, downErr := g.pump(w, s, buf, b-pos+1, slow < maxSlowSwaps)
 		s.Close()
 		pos += n
 		if downErr != nil || ctx.Err() != nil {
@@ -580,6 +584,9 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 				deadline = time.Now().Add(g.budget)
 			}
 			g.resumes.Add(1)
+			if errors.Is(upErr, errSlow) {
+				slow++
+			}
 			g.markBad(s.host, upErr)
 			if time.Now().After(deadline) { // 连得上却一直不给数据
 				g.giveups.Add(1)
@@ -592,7 +599,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 }
 
 // pump 搬数据;区分"上游断了"和"客户端走了"。只有等上游的时间计入停滞和测速。
-func (g *Gateway) pump(w io.Writer, s *stream, buf []byte, want int64) (n int64, upErr, downErr error) {
+func (g *Gateway) pump(w io.Writer, s *stream, buf []byte, want int64, checkRate bool) (n int64, upErr, downErr error) {
 	var waited time.Duration
 	var winBytes int64
 	for n < want {
@@ -618,8 +625,8 @@ func (g *Gateway) pump(w io.Writer, s *stream, buf []byte, want int64) (n int64,
 			return n, fmt.Errorf("传输中断: %w", err), nil
 		}
 		if waited >= g.rateWin {
-			if float64(winBytes)/waited.Seconds() < g.minRate {
-				return n, errStalled, nil
+			if checkRate && float64(winBytes)/waited.Seconds() < g.minRate {
+				return n, errSlow, nil
 			}
 			waited, winBytes = 0, 0
 		}
@@ -635,7 +642,7 @@ func newGateway(zurg *url.URL, dataDir, token string, tr http.RoundTripper) *Gat
 		api: "https://api.real-debrid.com/rest/1.0", token: token, dataDir: dataDir,
 		altHosts: []string{"lax5-4.download.real-debrid.com", "sea1-4.download.real-debrid.com", "den1-4.download.real-debrid.com"},
 		budget:   25 * time.Second, headerTO: 4 * time.Second, stallTO: 6 * time.Second, badFor: 10 * time.Minute, tiredFor: time.Minute,
-		minRate: 1.5e6, rateWin: 8 * time.Second,
+		minRate: 5e6, rateWin: 8 * time.Second,
 		urls: map[string]string{}, bad: map[string]time.Time{}, locks: map[string]*sync.Mutex{},
 		tired: map[string]time.Time{}, seen: map[string]bool{},
 	}
