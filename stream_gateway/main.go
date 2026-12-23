@@ -42,17 +42,21 @@ type Gateway struct {
 	hostList string // 服务器名单的网址;见 refreshHosts
 
 	budget   time.Duration // 一次请求连续失败多久才放弃;每次成功取到数据后重新计
-	headerTO time.Duration // 多久没有响应头就换服务器
+	hedge    time.Duration // 多久没有响应就同时再问一台(前一台不掐,谁先给用谁的)
+	headerTO time.Duration // 单台最多等多久
 	stallTO  time.Duration // 多久没有新数据就换服务器
 	badFor   time.Duration // 出问题的服务器避开多久
 	tiredFor time.Duration
-	minRate  float64 // 字节/秒;只计等上游的时间,低于它算过慢(1080p 原盘约需 4.4 MB/s)
+	apiWait  time.Duration // RD 接口一直拒绝给下载地址时最多等多久(多半是真没了,不等满 budget)
+	apiGap   time.Duration // 同一链接被拒后多久内不重复问;rclone 对读不出的文件会连着重试几十次
+	minRate  float64       // 字节/秒;只计等上游的时间,低于它算过慢(1080p 原盘约需 4.4 MB/s)
 	rateWin  time.Duration
 
 	mu       sync.Mutex
 	urls     map[string]string    // RD 链接 → 当前下载地址
 	bad      map[string]time.Time // 服务器 → 避开到何时
 	tired    map[string]time.Time // 链接 → 刚用完 budget 仍失败,此前只试一遍不久等(仍然每次都问云端)
+	refused  map[string]refusal
 	locks    map[string]*sync.Mutex
 	altHosts []string        // RD 分配的服务器不行时的备选,快的在前;同一下载地址在各台通用
 	seen     map[string]bool // RD 分配过的服务器
@@ -64,6 +68,11 @@ type Gateway struct {
 	loading atomic.Bool
 
 	retries, resumes, giveups atomic.Int64
+}
+
+type refusal struct {
+	err error
+	at  time.Time
 }
 
 type entry struct {
@@ -155,22 +164,37 @@ func (g *Gateway) downloadURL(ctx context.Context, link string) (string, bool, e
 	l.Lock() // 同一文件的并发请求只换一次链接
 	defer l.Unlock()
 	g.mu.Lock()
-	u := g.urls[link]
+	u, ref := g.urls[link], g.refused[link]
 	g.mu.Unlock()
 	if u != "" {
 		return u, false, nil
 	}
+	if ref.err != nil && time.Since(ref.at) < g.apiGap {
+		return "", false, ref.err
+	}
+	u, err := g.unrestrict(ctx, link)
+	g.mu.Lock()
+	if err == nil {
+		delete(g.refused, link)
+	} else if ctx.Err() == nil {
+		g.refused[link] = refusal{err, time.Now()}
+	}
+	g.mu.Unlock()
+	return u, err == nil, err
+}
+
+func (g *Gateway) unrestrict(ctx context.Context, link string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", g.api+"/unrestrict/link", strings.NewReader(url.Values{"link": {link}}.Encode()))
 	if err != nil {
-		return "", false, err
+		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+g.token)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := g.client.Do(req)
 	if err != nil {
-		return "", false, errors.New("换链接连不上")
+		return "", errors.New("换链接连不上")
 	}
 	defer resp.Body.Close()
 	var r struct {
@@ -193,11 +217,11 @@ func (g *Gateway) downloadURL(ctx context.Context, link string) (string, bool, e
 		if scan {
 			go g.refreshHosts(r.Download)
 		}
-		return r.Download, true, nil
+		return r.Download, nil
 	case resp.StatusCode == 451:
-		return "", false, errBlocked
+		return "", errBlocked
 	}
-	return "", false, fmt.Errorf("换链接 HTTP %d %s", resp.StatusCode, r.Error)
+	return "", fmt.Errorf("换链接 HTTP %d %s", resp.StatusCode, r.Error)
 }
 
 func (g *Gateway) dropURL(link, u string) {
@@ -219,27 +243,27 @@ func (g *Gateway) markBad(host string, why error) {
 	log.Printf("避开服务器 %s %v: %v", short(host), g.badFor, why)
 }
 
-// hosts 先给分配的那台,再给备选,每轮最多 4 台(免得全断时一轮就耗掉几十秒)。
-// 避开期内的不排进来;一台可用的都没有时才回头试它们。
-func (g *Gateway) hosts(own string) []string {
+// hosts 挑这一轮要问的服务器,最多 4 台:本次请求里还没失败过的优先(所以每轮会换一批),
+// 其次是没在避开期的,再其次先分配的那台、后备选(快的在前)。
+func (g *Gateway) hosts(own string, failed map[string]int) []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := time.Now()
-	var ok, avoid []string
-	for i, h := range append([]string{own}, g.altHosts...) {
-		if i > 0 && h == own {
-			continue
+	all := []string{own}
+	for _, h := range g.altHosts {
+		if h != own {
+			all = append(all, h)
 		}
+	}
+	rank := func(h string) int {
+		n := failed[h] * 2
 		if g.bad[h].After(now) {
-			avoid = append(avoid, h)
-		} else {
-			ok = append(ok, h)
+			n++
 		}
+		return n
 	}
-	if len(ok) == 0 {
-		ok = avoid
-	}
-	return ok[:min(len(ok), 4)]
+	sort.SliceStable(all, func(i, j int) bool { return rank(all[i]) < rank(all[j]) })
+	return all[:min(len(all), 4)]
 }
 
 var hostRe = regexp.MustCompile(`^[a-z0-9-]+\.download\.real-debrid\.com$`)
@@ -303,14 +327,15 @@ func (g *Gateway) refreshHosts(sample string) {
 			defer func() { <-slot }()
 			t0 := time.Now()
 			for i := int64(1); i <= 2; i++ {
-				s, _, err := g.try(ctx, u, h, i<<20, i<<20+65535)
+				c, cancel := context.WithTimeout(ctx, g.hedge)
+				s, _, err := g.try(c, u, h, i<<20, i<<20+65535)
 				if err != nil {
+					cancel()
 					return
 				}
-				t := time.AfterFunc(g.stallTO, s.cancel)
 				n, _ := io.CopyN(io.Discard, s.body, 65536)
-				t.Stop()
 				s.Close()
+				cancel()
 				if n != 65536 {
 					return
 				}
@@ -322,7 +347,10 @@ func (g *Gateway) refreshHosts(sample string) {
 	}
 	wg.Wait()
 	if len(good) < 2 {
-		log.Printf("测了 %d 台服务器只有 %d 台能用,沿用原来的备选", len(names), len(good))
+		log.Printf("测了 %d 台服务器只有 %d 台能用,沿用原来的备选,10 分钟后再测", len(names), len(good))
+		g.mu.Lock()
+		g.nextScan = time.Now().Add(10 * time.Minute)
+		g.mu.Unlock()
 		return
 	}
 	sort.Slice(good, func(i, j int) bool { return good[i].cost < good[j].cost })
@@ -373,16 +401,111 @@ func (g *Gateway) try(ctx context.Context, u *url.URL, host string, a, b int64) 
 	return &stream{resp.Body, host, cancel}, 206, nil
 }
 
-// open 从 a 开始取流,直到成功、确认封禁、客户端离开或到 deadline。
-func (g *Gateway) open(ctx context.Context, cands []entry, a, b int64, deadline time.Time) (*stream, error) {
+func gone(code int) bool { return code == 401 || code == 403 || code == 404 || code == 410 }
+
+// race 依次向 hosts 要同一段数据:前一台失败就马上问下一台,迟迟没响应就同时再问一台。
+// 云端偶尔有某一段谁都取不出来,所以只有别的服务器取到了,才认定先前那几台有问题。
+func (g *Gateway) race(ctx context.Context, u *url.URL, hosts []string, a, b int64, fresh bool, failed map[string]int) (*stream, int, error) {
+	type result struct {
+		i    int
+		s    *stream
+		code int
+		err  error
+	}
+	var (
+		ch      = make(chan result, len(hosts))
+		cancels []context.CancelFunc
+		since   []time.Time
+		errs    = make([]error, len(hosts))
+		running int
+		last    result
+	)
+	launch := func() {
+		i := len(cancels)
+		if i == len(hosts) {
+			return
+		}
+		actx, cancel := context.WithCancel(ctx)
+		cancels, since = append(cancels, cancel), append(since, time.Now())
+		running++
+		go func() {
+			s, code, err := g.try(actx, u, hosts[i], a, b)
+			ch <- result{i, s, code, err}
+		}()
+	}
+	stop := func(keep int) {
+		for i, c := range cancels {
+			if i != keep {
+				c()
+			}
+		}
+		go func(n int) { // 收掉慢一步才成功的
+			for ; n > 0; n-- {
+				if r := <-ch; r.s != nil {
+					r.s.Close()
+				}
+			}
+		}(running)
+	}
+	launch()
+	tick := time.NewTicker(g.hedge)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			stop(-1)
+			return nil, 0, ctx.Err()
+		case <-tick.C:
+			launch()
+		case r := <-ch:
+			running--
+			if r.err == nil {
+				took := time.Since(since[r.i])
+				for i := range cancels {
+					if i != r.i && errs[i] != nil {
+						g.markBad(hosts[i], errs[i])
+					} else if w := time.Since(since[i]); i != r.i && w > g.hedge && w > 2*took { // 大家都慢就不怪它
+						g.markBad(hosts[i], fmt.Errorf("%v 内没有响应,别的服务器有", g.hedge))
+					}
+				}
+				stop(r.i)
+				inner, outer := r.s.cancel, cancels[r.i]
+				r.s.cancel = func() { inner(); outer() }
+				return r.s, 206, nil
+			}
+			cancels[r.i]()
+			errs[r.i] = r.err
+			failed[hosts[r.i]]++
+			last = r
+			last.err = fmt.Errorf("%s: %w", short(hosts[r.i]), r.err)
+			if r.code == 429 || (gone(r.code) && !fresh) {
+				stop(-1)
+				return nil, r.code, last.err
+			}
+			if len(cancels) < len(hosts) {
+				launch()
+				tick.Reset(g.hedge)
+			} else if running == 0 {
+				return nil, last.code, last.err
+			}
+		}
+	}
+}
+
+// open 从 a 开始取流,直到成功、确认封禁、客户端离开或到 deadline。avoid 是刚刚传到一半停掉的服务器,排到最后。
+func (g *Gateway) open(ctx context.Context, cands []entry, a, b int64, deadline time.Time, avoid string) (*stream, error) {
 	var last error
+	began, failed := time.Now(), map[string]int{}
+	if avoid != "" {
+		failed[avoid] = 1
+	}
 	for n := 0; ; n++ {
-		blocked := 0
-	cand:
+		blocked, refused := 0, 0
 		for _, c := range cands {
 			raw, fresh, err := g.downloadURL(ctx, c.link)
 			if err != nil {
 				last = err
+				refused++
 				if errors.Is(err, errBlocked) {
 					blocked++
 				}
@@ -393,26 +516,16 @@ func (g *Gateway) open(ctx context.Context, cands []entry, a, b int64, deadline 
 				last = err
 				continue
 			}
-			for _, h := range g.hosts(u.Host) {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
+			s, code, err := g.race(ctx, u, g.hosts(u.Host, failed), a, b, fresh, failed)
+			if err == nil {
+				if avoid != "" && s.host != avoid {
+					g.markBad(avoid, errStalled)
 				}
-				s, code, err := g.try(ctx, u, h, a, b)
-				if err == nil {
-					return s, nil
-				}
-				last = fmt.Errorf("%s: %w", short(h), err)
-				switch code {
-				case 401, 403, 404, 410:
-					g.dropURL(c.link, raw)
-					if !fresh {
-						continue cand // 地址过期:下一轮换新地址再试
-					}
-				case 429:
-					continue cand
-				default:
-					g.markBad(h, err)
-				}
+				return s, nil
+			}
+			last = err
+			if gone(code) {
+				g.dropURL(c.link, raw) // 地址过期:下一轮换新地址再试
 			}
 		}
 		if blocked == len(cands) {
@@ -422,7 +535,7 @@ func (g *Gateway) open(ctx context.Context, cands []entry, a, b int64, deadline 
 			return nil, ctx.Err()
 		}
 		wait := min(300*time.Millisecond<<min(n, 4), 3*time.Second)
-		if time.Now().Add(wait).After(deadline) {
+		if time.Now().Add(wait).After(deadline) || (refused == len(cands) && time.Since(began)+wait > g.apiWait) {
 			return nil, last
 		}
 		g.retries.Add(1)
@@ -528,7 +641,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-	ctx, pos, sent, slow := r.Context(), a, false, 0
+	ctx, pos, sent, slow, stalled := r.Context(), a, false, 0, ""
 	buf := make([]byte, 256<<10)
 	deadline := time.Now().Add(g.budget)
 	g.mu.Lock()
@@ -537,7 +650,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 	}
 	g.mu.Unlock()
 	for pos <= b {
-		s, err := g.open(ctx, cands, pos, b, deadline)
+		s, err := g.open(ctx, cands, pos, b, deadline, stalled)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -587,7 +700,7 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 			if errors.Is(upErr, errSlow) {
 				slow++
 			}
-			g.markBad(s.host, upErr)
+			stalled = s.host                // 下一台取得到同一段,才算它有问题
 			if time.Now().After(deadline) { // 连得上却一直不给数据
 				g.giveups.Add(1)
 				log.Printf("放弃 %s @%d: %v", name, pos, upErr)
@@ -641,10 +754,10 @@ func newGateway(zurg *url.URL, dataDir, token string, tr http.RoundTripper) *Gat
 		zurg: httputil.NewSingleHostReverseProxy(zurg), client: &http.Client{Transport: tr},
 		api: "https://api.real-debrid.com/rest/1.0", token: token, dataDir: dataDir,
 		altHosts: []string{"lax5-4.download.real-debrid.com", "sea1-4.download.real-debrid.com", "den1-4.download.real-debrid.com"},
-		budget:   25 * time.Second, headerTO: 4 * time.Second, stallTO: 6 * time.Second, badFor: 10 * time.Minute, tiredFor: time.Minute,
+		budget:   25 * time.Second, hedge: 4 * time.Second, headerTO: 20 * time.Second, stallTO: 6 * time.Second, badFor: 10 * time.Minute, tiredFor: time.Minute, apiWait: 8 * time.Second, apiGap: 2 * time.Second,
 		minRate: 5e6, rateWin: 8 * time.Second,
 		urls: map[string]string{}, bad: map[string]time.Time{}, locks: map[string]*sync.Mutex{},
-		tired: map[string]time.Time{}, seen: map[string]bool{},
+		tired: map[string]time.Time{}, refused: map[string]refusal{}, seen: map[string]bool{},
 	}
 }
 

@@ -142,7 +142,9 @@ func setup(t *testing.T) (*fakeRD, *Gateway, *httptest.Server) {
 	t.Cleanup(zurg.Close)
 	u, _ := url.Parse(zurg.URL)
 	g := newGateway(u, dir, "T", f)
-	g.budget, g.headerTO, g.stallTO, g.rateWin = 1500*time.Millisecond, 80*time.Millisecond, 80*time.Millisecond, 150*time.Millisecond
+	g.hedge, g.headerTO = 80*time.Millisecond, 700*time.Millisecond
+	g.budget, g.stallTO, g.rateWin = 1500*time.Millisecond, 80*time.Millisecond, 150*time.Millisecond
+	g.apiGap, g.apiWait = 50*time.Millisecond, 600*time.Millisecond
 	if err := g.loadIndex(); err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +261,7 @@ func TestTotalOutageFailsThenRecoversAtOnce(t *testing.T) {
 				t.Fatalf("故障中应回 %d,得到 %d err=%v", want, c, err)
 			}
 			f.set(func() { f.host, f.api = nil, nil })
+			time.Sleep(60 * time.Millisecond) // apiGap
 			mustRead(t, f, s, 0, 99)
 		})
 	}
@@ -477,31 +480,87 @@ func TestHostListUnavailableKeepsWorking(t *testing.T) {
 	mustRead(t, f, s, 0, 99)
 }
 
-func TestDeadFileAnswersQuicklyOnRepeat(t *testing.T) {
-	f, _, s := setup(t)
+func TestDeadFileAnswersQuicklyWithoutFloodingAPI(t *testing.T) {
+	f, g, s := setup(t)
 	f.set(func() { f.api = func() (int, string) { return 503, `{"error":"hoster_unavailable"}` } })
+	t0 := time.Now()
 	get(t, s.URL, film, "bytes=0-99")
+	if d := time.Since(t0); d > g.budget-300*time.Millisecond {
+		t.Errorf("接口明说取不到,还等了 %v", d)
+	}
 	n, t0 := f.unres.Load(), time.Now()
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 60; i++ { // rclone 读不出时会这样连着重试
 		if c, _, _, _ := get(t, s.URL, film, "bytes=0-99"); c != 503 {
 			t.Fatalf("HTTP %d", c)
 		}
 	}
-	if d := time.Since(t0); d > 500*time.Millisecond {
+	d := time.Since(t0)
+	if d > 500*time.Millisecond {
 		t.Errorf("重复读死片还在久等: %v", d)
 	}
-	if f.unres.Load() < n+5 {
-		t.Error("重复读时没有再问云端,等于记了坏标记")
+	if k, most := f.unres.Load()-n, 2*(int64(d/g.apiGap)+2); k > most { // 2 个候选链接
+		t.Errorf("60 次重试问了云端 %d 次,超过 %d", k, most)
+	}
+	time.Sleep(60 * time.Millisecond)
+	n = f.unres.Load()
+	get(t, s.URL, film, "bytes=0-99")
+	if f.unres.Load() == n {
+		t.Error("过了间隔还不问云端,等于记了坏标记")
 	}
 	f.set(func() { f.api = nil })
+	time.Sleep(60 * time.Millisecond)
 	mustRead(t, f, s, 0, 99)
 }
 
-func TestSlowHomeNetworkDoesNotKeepHopping(t *testing.T) {
+// 云端某一段谁都慢:要等得到,而且不能把好服务器都记成有问题。
+func TestSlowRegionBlamesNobody(t *testing.T) {
 	f, g, s := setup(t)
-	f.set(func() { f.body = func(_ string, _ int, r io.Reader) io.Reader { return slow{r} } })
-	mustRead(t, f, s, 0, 199999)
-	if n := g.resumes.Load(); n != maxSlowSwaps {
-		t.Fatalf("到处都慢时应只换 %d 次,实际 %d", maxSlowSwaps, n)
+	f.set(func() {
+		f.host = func(string, int) (int, error) { time.Sleep(400 * time.Millisecond); return 206, nil }
+	})
+	mustRead(t, f, s, 0, 99999)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for h := range g.bad {
+		if h != own { // 第一台比别人晚响应可以算它的
+			t.Errorf("冤枉了 %s", h)
+		}
 	}
+}
+
+func TestHungRegionFailsInTimeAndBlamesNobody(t *testing.T) {
+	f, g, s := setup(t)
+	f.set(func() { f.host = func(string, int) (int, error) { return -1, nil } })
+	t0 := time.Now()
+	if c, _, _, err := get(t, s.URL, film, "bytes=0-99"); err != nil || c != 503 {
+		t.Fatalf("HTTP %d err=%v", c, err)
+	}
+	if d := time.Since(t0); d > 4*time.Second {
+		t.Errorf("等了 %v 才放弃", d)
+	}
+	g.mu.Lock()
+	n := len(g.bad)
+	g.mu.Unlock()
+	if n != 0 {
+		t.Errorf("谁都取不出来,却记了 %d 台服务器有问题", n)
+	}
+	f.set(func() { f.host = nil })
+	mustRead(t, f, s, 0, 99)
+}
+
+func TestReachesGoodHostBeyondFirstFour(t *testing.T) {
+	f, g, s := setup(t)
+	g.altHosts = nil
+	for i := 0; i < 8; i++ {
+		g.altHosts = append(g.altHosts, fmt.Sprintf("h%d-4.download.real-debrid.com", i))
+	}
+	f.set(func() {
+		f.host = func(h string, _ int) (int, error) {
+			if strings.HasPrefix(h, "h7-") {
+				return 206, nil
+			}
+			return 503, nil
+		}
+	})
+	mustRead(t, f, s, 0, 99)
 }
