@@ -1,6 +1,7 @@
 from base import *
 from utils.logger import *
 from utils.processes import ProcessHandler
+import stream_gateway
 
 logger = get_logger()
 
@@ -73,6 +74,7 @@ def setup():
         with open("/config/rclone.config", "w") as f:
             if RDAPIKEY:
                 rd_port = get_port_from_config(config_file_path_rd, 'RDAPIKEY')
+                rd_port = stream_gateway.start(rd_port, logger, ProcessHandler) or rd_port
                 f.write(f"[{RCLONEMN_RD}]\n")
                 f.write("type = webdav\n")
                 f.write(f"url = http://localhost:{rd_port}/dav\n")

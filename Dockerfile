@@ -1,7 +1,12 @@
 ﻿FROM rclone/rclone:latest AS rclone-stage
 
+FROM golang:1.27-alpine AS streamgw-stage
+COPY stream_gateway/ /src/
+RUN cd /src && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /streamgw .
+
 FROM python:3.11-alpine
 COPY --from=rclone-stage /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=streamgw-stage /streamgw /usr/local/bin/streamgw
 
 WORKDIR /
 
