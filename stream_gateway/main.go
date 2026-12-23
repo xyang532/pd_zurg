@@ -38,19 +38,24 @@ type Gateway struct {
 	api      string
 	token    string
 	dataDir  string
-	altHosts []string // RD 分配的服务器不行时的备选:同一地址在各台通用
+	hostList string // 服务器名单的网址;见 refreshHosts
 
 	budget   time.Duration // 一次请求连续失败多久才放弃;每次成功取到数据后重新计
 	headerTO time.Duration // 多久没有响应头就换服务器
 	stallTO  time.Duration // 多久没有新数据就换服务器
 	badFor   time.Duration // 出问题的服务器避开多久
-	minRate  float64       // 字节/秒;只计等上游的时间,低于它算过慢
+	tiredFor time.Duration
+	minRate  float64 // 字节/秒;只计等上游的时间,低于它算过慢
 	rateWin  time.Duration
 
-	mu    sync.Mutex
-	urls  map[string]string    // RD 链接 → 当前下载地址
-	bad   map[string]time.Time // 服务器 → 避开到何时
-	locks map[string]*sync.Mutex
+	mu       sync.Mutex
+	urls     map[string]string    // RD 链接 → 当前下载地址
+	bad      map[string]time.Time // 服务器 → 避开到何时
+	tired    map[string]time.Time // 链接 → 刚用完 budget 仍失败,此前只试一遍不久等(仍然每次都问云端)
+	locks    map[string]*sync.Mutex
+	altHosts []string        // RD 分配的服务器不行时的备选,快的在前;同一下载地址在各台通用
+	seen     map[string]bool // RD 分配过的服务器
+	nextScan time.Time
 
 	idxMu   sync.RWMutex
 	idx     map[string][]entry
@@ -176,7 +181,17 @@ func (g *Gateway) downloadURL(ctx context.Context, link string) (string, bool, e
 	case resp.StatusCode == 200 && r.Download != "":
 		g.mu.Lock()
 		g.urls[link] = r.Download
+		scan := false
+		if u, err := url.Parse(r.Download); err == nil && hostRe.MatchString(u.Host) {
+			g.seen[u.Host] = true
+			if scan = g.hostList != "" && time.Now().After(g.nextScan); scan {
+				g.nextScan = time.Now().Add(24 * time.Hour)
+			}
+		}
 		g.mu.Unlock()
+		if scan {
+			go g.refreshHosts(r.Download)
+		}
 		return r.Download, true, nil
 	case resp.StatusCode == 451:
 		return "", false, errBlocked
@@ -203,7 +218,8 @@ func (g *Gateway) markBad(host string, why error) {
 	log.Printf("避开服务器 %s %v: %v", short(host), g.badFor, why)
 }
 
-// hosts 先给分配的那台,再给备选;避开期内的排到最后而不是剔除,这样全都出过问题时仍会再试。
+// hosts 先给分配的那台,再给备选,每轮最多 4 台(免得全断时一轮就耗掉几十秒)。
+// 避开期内的不排进来;一台可用的都没有时才回头试它们。
 func (g *Gateway) hosts(own string) []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -219,7 +235,105 @@ func (g *Gateway) hosts(own string) []string {
 			ok = append(ok, h)
 		}
 	}
-	return append(ok, avoid...)
+	if len(ok) == 0 {
+		ok = avoid
+	}
+	return ok[:min(len(ok), 4)]
+}
+
+var hostRe = regexp.MustCompile(`^[a-z0-9-]+\.download\.real-debrid\.com$`)
+
+// refreshHosts 每天一次:拿名单,用一个真实下载地址逐台取数据,留下两次都成功的里最快的 8 台。
+// 名单是第三方维护的,所以只认 RD 域名,且必须实际取到数据才采用;拿不到就用 RD 分配过的和现有的。
+func (g *Gateway) refreshHosts(sample string) {
+	u, err := url.Parse(sample)
+	if err != nil {
+		return
+	}
+	names := map[string]bool{u.Host: true}
+	g.mu.Lock()
+	for h := range g.seen {
+		names[h] = true
+	}
+	for _, h := range g.altHosts {
+		names[h] = true
+	}
+	g.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", g.hostList, nil)
+	if err == nil {
+		var resp *http.Response
+		if resp, err = g.client.Do(req); err == nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				err = fmt.Errorf("HTTP %d", resp.StatusCode)
+			} else {
+				for _, line := range strings.Split(string(b), "\n") {
+					if h, _, _ := strings.Cut(strings.TrimSpace(line), "|"); hostRe.MatchString(h) {
+						names[h] = true
+					}
+				}
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("拿不到服务器名单(%v),只在已知的 %d 台里挑,1 小时后再试", err, len(names))
+		g.mu.Lock()
+		g.nextScan = time.Now().Add(time.Hour)
+		g.mu.Unlock()
+	}
+	type result struct {
+		host string
+		cost time.Duration
+	}
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		good []result
+		slot = make(chan struct{}, 8)
+	)
+	for h := range names {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slot <- struct{}{}
+			defer func() { <-slot }()
+			t0 := time.Now()
+			for i := int64(1); i <= 2; i++ {
+				s, _, err := g.try(ctx, u, h, i<<20, i<<20+65535)
+				if err != nil {
+					return
+				}
+				t := time.AfterFunc(g.stallTO, s.cancel)
+				n, _ := io.CopyN(io.Discard, s.body, 65536)
+				t.Stop()
+				s.Close()
+				if n != 65536 {
+					return
+				}
+			}
+			mu.Lock()
+			good = append(good, result{h, time.Since(t0) / 2})
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if len(good) < 2 {
+		log.Printf("测了 %d 台服务器只有 %d 台能用,沿用原来的备选", len(names), len(good))
+		return
+	}
+	sort.Slice(good, func(i, j int) bool { return good[i].cost < good[j].cost })
+	var pick, show []string
+	for _, r := range good[:min(len(good), 8)] {
+		pick = append(pick, r.host)
+		show = append(show, fmt.Sprintf("%s %.2fs", short(r.host), r.cost.Seconds()))
+	}
+	g.mu.Lock()
+	g.altHosts = pick
+	g.mu.Unlock()
+	log.Printf("测了 %d 台服务器,%d 台能用;备选: %s", len(names), len(good), strings.Join(show, ", "))
 }
 
 type stream struct {
@@ -352,7 +466,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.idxMu.RLock()
 		n := len(g.idx)
 		g.idxMu.RUnlock()
-		fmt.Fprintf(w, `{"files":%d,"retries":%d,"resumes":%d,"giveups":%d}`+"\n", n, g.retries.Load(), g.resumes.Load(), g.giveups.Load())
+		g.mu.Lock()
+		var alt []string
+		for _, h := range g.altHosts {
+			alt = append(alt, short(h))
+		}
+		g.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{"files": n, "retries": g.retries.Load(), "resumes": g.resumes.Load(), "giveups": g.giveups.Load(), "hosts": alt})
 		return
 	}
 	if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/dav/") || strings.HasSuffix(r.URL.Path, "/") {
@@ -407,6 +527,11 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 	ctx, pos, sent := r.Context(), a, false
 	buf := make([]byte, 256<<10)
 	deadline := time.Now().Add(g.budget)
+	g.mu.Lock()
+	if g.tired[cands[0].link].After(time.Now()) {
+		deadline = time.Now()
+	}
+	g.mu.Unlock()
 	for pos <= b {
 		s, err := g.open(ctx, cands, pos, b, deadline)
 		if err != nil {
@@ -414,7 +539,15 @@ func (g *Gateway) serveFile(w http.ResponseWriter, r *http.Request, name string,
 				return
 			}
 			g.giveups.Add(1)
-			log.Printf("放弃 %s @%d: %v", name, pos, err)
+			g.mu.Lock()
+			first := !g.tired[cands[0].link].After(time.Now())
+			if first {
+				g.tired[cands[0].link] = time.Now().Add(g.tiredFor)
+			}
+			g.mu.Unlock()
+			if first {
+				log.Printf("放弃 %s @%d: %v", name, pos, err)
+			}
 			if sent {
 				panic(http.ErrAbortHandler) // 已经发了一半:断开连接,让 rclone 知道没读完
 			}
@@ -501,16 +634,17 @@ func newGateway(zurg *url.URL, dataDir, token string, tr http.RoundTripper) *Gat
 		zurg: httputil.NewSingleHostReverseProxy(zurg), client: &http.Client{Transport: tr},
 		api: "https://api.real-debrid.com/rest/1.0", token: token, dataDir: dataDir,
 		altHosts: []string{"lax5-4.download.real-debrid.com", "sea1-4.download.real-debrid.com", "den1-4.download.real-debrid.com"},
-		budget:   25 * time.Second, headerTO: 4 * time.Second, stallTO: 6 * time.Second, badFor: 10 * time.Minute,
+		budget:   25 * time.Second, headerTO: 4 * time.Second, stallTO: 6 * time.Second, badFor: 10 * time.Minute, tiredFor: time.Minute,
 		minRate: 1.5e6, rateWin: 8 * time.Second,
 		urls: map[string]string{}, bad: map[string]time.Time{}, locks: map[string]*sync.Mutex{},
+		tired: map[string]time.Time{}, seen: map[string]bool{},
 	}
 }
 
 var tokenRe = regexp.MustCompile(`(?m)^token:\s*["']?([A-Za-z0-9]+)`)
 
 func main() {
-	log.SetFlags(log.LstdFlags | log.LUTC)
+	log.SetFlags(0) // 时间由 pd_zurg 的日志器加
 	env := func(k, d string) string {
 		if v := os.Getenv(k); v != "" {
 			return v
@@ -543,6 +677,7 @@ func main() {
 		tr.Proxy = http.ProxyURL(pu)
 	}
 	g := newGateway(zurg, filepath.Join(dir, "data"), string(m[1]), tr)
+	g.hostList = env("STREAMGW_HOST_LIST", "https://nzimhzbfnannoxumremm.supabase.co/storage/v1/object/public/public-files/servers.txt")
 	if d, err := time.ParseDuration(os.Getenv("STREAMGW_BUDGET")); err == nil {
 		g.budget = d
 	}

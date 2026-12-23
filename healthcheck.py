@@ -39,6 +39,11 @@ try:
             "error_message": "The Zurg AD process is not running.",
             "should_run": str(ZURG).lower() == 'true' and ADAPIKEY
         },
+        "stream_gateway": {
+            "regex": re.compile(r'/usr/local/bin/streamgw'),
+            "error_message": "The stream gateway process is not running.",
+            "should_run": bool(os.getenv('STREAM_GATEWAY_PORT')) and os.path.exists('/usr/local/bin/streamgw') and not os.getenv('ZURG_USER')
+        },
         "plex_debrid": {
             "regex": re.compile(r'python ./plex_debrid/main.py --config-dir /config'),
             "error_message": "The plex_debrid process is not running.",

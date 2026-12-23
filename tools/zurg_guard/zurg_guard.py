@@ -10,11 +10,14 @@ zurg 守护:接替 zurg 自带的修复(已用 /config/config.yml 关掉 enable_
   而 RD 上那份旧缓存一直能读。全库 45 条被这样锁住,39 条其实能读。
   另一类是 zurg 进程内状态坏掉(404 修复循环),数据都对但就是读不出,重启即好(10-01、11-14 各一次)。
 
+2026-12-23 起播放改走取流网关(stream_gateway/),不再经过 zurg 会出错的取流,本守护转为只观察:
+抽查对象换成网关,发现问题只记日志。观察期满没问题就整个删掉。
+
 每轮(DSM 计划任务每 10 分钟,root)做三件事:
   1. 扫 RD/data/*.json 里带 IsBroken / Unfixable 的记录,逐个用 RD 直连验(unrestrict + Range 读 64 KiB):
      读得到 = zurg 误判 → 清标记(先备份);读不到 = RD 侧死档,归 autoheal 管,这里只记一次。
-  2. 经 zurg 的 WebDAV 抽查片库:先查日志里刚报过读取失败的文件,再按游标轮流查,每轮 --probe 个。
-     zurg 读不到而 RD 直连读得到 = zurg 侧故障 → 需要重启 zurg。
+  2. 经网关的 WebDAV 抽查片库:先查日志里刚报过读取失败的文件,再按游标轮流查,每轮 --probe 个。
+     网关读不到而 RD 直连读得到 = 网关侧故障,记下来。
   3. 需要清标记或重启时,先确认没人在用(Plex 无播放、容器里没有 autoheal 等脚本、宿主机没有 ffmpeg 在读挂载),
      再 stop → 改 json → start → 复验;有人在用就推迟到下一轮。
      重启有冷却和每日上限;同一个文件重启两次还读不出就停手,记 STUCK 等人看。
@@ -60,7 +63,8 @@ PDZURG_LOG_GLOB = BASE + "/log/PDZURG-*.log"
 LOCK = "/tmp/zurg_guard.lock"
 PLEX_PREFS = ("/volume1/docker/plex/library/Library/Application Support/"
               "Plex Media Server/Preferences.xml")
-DAV = "http://127.0.0.1:8800/dav"
+DAV = "http://127.0.0.1:8801/dav"           # 取流网关;文件内容不再经过 zurg(8800)
+OBSERVE_ONLY = True                          # 网关不存状态,重启帮不上忙还会打断播放,所以只检查只记录
 PLEX = "http://127.0.0.1:32400"
 RD_API = "https://api.real-debrid.com/rest/1.0"
 CONTAINER = "pd_zurg"
@@ -607,7 +611,7 @@ class Guard(object):
                     self.once("found:" + tid, "1", "FOUND", "%s:zurg 标了坏(Unfixable=%r),RD 直连能读 → 要清标记"
                               % (rec.get("Name", tid), rec.get("Unfixable", "")))
 
-        # 2. 经 zurg 抽查片库
+        # 2. 经网关抽查片库
         files, sizes = self.listing()
         priority = [r for r in self.recent_failures() if r in sizes]
         batch, self.state["cursor"] = pick_batch(files, self.state.get("cursor", 0), self.args.probe, priority)
@@ -620,7 +624,7 @@ class Guard(object):
             if probe_ok(status, nbytes, expected):
                 if rel in stuck:
                     del stuck[rel]
-                    self.log("RECOVER", "%s 经 zurg 又能读了" % rel)
+                    self.log("RECOVER", "%s 经网关又能读了" % rel)
                 self.forget("probe:" + rel)
                 self.forget("zside:" + rel)
                 continue
@@ -630,7 +634,7 @@ class Guard(object):
             cands = [c for c in idx.get(os.path.basename(rel), []) if c[2] == sizes.get(rel)] or \
                 idx.get(os.path.basename(rel), [])
             if not cands:
-                self.once("probe:" + rel, "unmapped", "WARN", "%s 经 zurg 读失败(%s),但在 zurg 记录里找不到对应种子" % (rel, status))
+                self.once("probe:" + rel, "unmapped", "WARN", "%s 经网关读失败(%s),但在 zurg 记录里找不到对应种子" % (rel, status))
                 continue
             tid, key, size = cands[0]
             grade, detail = self.rd_check(recs[tid]["SelectedFiles"][key].get("Link", ""), size)
@@ -639,7 +643,7 @@ class Guard(object):
                 return 1
             if grade == "ok":
                 if stuck.get(rel, 0) >= STUCK_AFTER_RESTARTS:
-                    self.once("probe:" + rel, "stuck", "STUCK", "%s 经 zurg 读不出(%s)而 RD 能读,已重启 %d 次仍不好,停止为它重启,需要人看"
+                    self.once("probe:" + rel, "stuck", "STUCK", "%s 经网关读不出(%s)而 RD 能读,已重启 %d 次仍不好,停止为它重启,需要人看"
                               % (rel, status, stuck[rel]))
                     continue
                 zurg_side[rel] = (status, sizes.get(rel))
@@ -647,19 +651,19 @@ class Guard(object):
                     new, changed = unflag(recs[tid], {key})
                     if changed:
                         fixes[tid] = new
-                self.once("zside:" + rel, str(status), "FOUND", "%s:经 zurg 读失败(%s),%s → zurg 侧故障" % (rel, status, detail))
+                self.once("zside:" + rel, str(status), "FOUND", "%s:经网关读失败(%s),%s → 网关侧故障" % (rel, status, detail))
             elif grade in ("dead", "rdfail"):
                 rd_side[rel] = detail
-                self.once("probe:" + rel, grade, "RDSIDE", "%s 经 zurg 读失败(%s),RD 也读不了(%s),归 autoheal" % (rel, status, detail))
+                self.once("probe:" + rel, grade, "RDSIDE", "%s 经网关读失败(%s),RD 也读不了(%s),归 autoheal" % (rel, status, detail))
             else:
-                self.once("probe:" + rel, "untested", "UNTESTED", "%s 经 zurg 读失败(%s),RD 这轮没测到(%s)" % (rel, status, detail))
+                self.once("probe:" + rel, "untested", "UNTESTED", "%s 经网关读失败(%s),RD 这轮没测到(%s)" % (rel, status, detail))
 
         self.state["last_run"] = self.stamp()
         day = self.stamp()[:10]
         daily = self.state.setdefault("daily", {})
         if daily.get("day") != day:
             if daily.get("day"):
-                self.log("SUMMARY", "%s:抽查 %d 次、zurg 读失败 %d 次、清标记 %d 条、重启 %d 次、卡住 %d 个"
+                self.log("SUMMARY", "%s:抽查 %d 次、网关读失败 %d 次、清标记 %d 条、重启 %d 次、卡住 %d 个"
                          % (daily["day"], daily.get("probed", 0), daily.get("failed", 0), daily.get("fixed", 0),
                             daily.get("restarts", 0), len(stuck)))
             daily.clear()
@@ -676,8 +680,8 @@ class Guard(object):
         if not self.args.apply:
             self.log("DRYRUN", "需要 " + what + ";加 --apply 才会 stop → 改记录 → start")
             return 0
-        if self.args.no_restart:
-            self.log("DRYRUN", "需要 " + what + ";--no-restart,本轮不动手")
+        if self.args.no_restart or OBSERVE_ONLY:
+            self.log("DRYRUN", "本来要 " + what + ";只观察,不动手")
             return 0
         ok, why = may_restart(time.time(), self.state.get("restarts", []), self.busy_reasons())
         if not ok:
@@ -690,7 +694,7 @@ class Guard(object):
         daily["restarts"] = daily.get("restarts", 0) + 1
         daily["fixed"] = daily.get("fixed", 0) + len(fixes)
 
-        # 复验:清过标记的文件 + zurg 侧读不出的文件,都要经 zurg 真读出来才算
+        # 复验:清过标记的文件 + zurg 侧读不出的文件,都要经网关真读出来才算
         recheck = dict(zurg_side)
         for tid, rec in fixes.items():
             for key, f in live_files(rec):
@@ -709,7 +713,7 @@ class Guard(object):
             else:
                 bad += 1
                 stuck[rel] = stuck.get(rel, 0) + 1
-                self.log("STILL", "%s 重启后经 zurg 仍读不出(%s),第 %d 次" % (rel, status, stuck[rel]))
+                self.log("STILL", "%s 重启后经网关仍读不出(%s),第 %d 次" % (rel, status, stuck[rel]))
         # 记录是否被 zurg 启动时覆盖回去
         reverted = [tid for tid in fixes if needs_attention(self._reload(tid) or {})]
         if reverted:
@@ -729,7 +733,7 @@ class Guard(object):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="zurg 守护:RD 直连验证后清误标、重启卡住的 zurg")
     ap.add_argument("--apply", action="store_true", help="真的动手(默认只报告)")
-    ap.add_argument("--probe", type=int, default=40, help="每轮经 zurg 抽查多少个文件(默认 40)")
+    ap.add_argument("--probe", type=int, default=40, help="每轮经网关抽查多少个文件(默认 40)")
     ap.add_argument("--no-restart", action="store_true", help="只检查不重启")
     args = ap.parse_args(argv)
 

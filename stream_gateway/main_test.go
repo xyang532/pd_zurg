@@ -33,6 +33,7 @@ type fakeRD struct {
 	unres  atomic.Int64
 	valid  string // 当前有效的下载码;旧码回 404
 	served atomic.Int64
+	list   string
 }
 
 type ctxBody struct {
@@ -69,6 +70,12 @@ func (f *fakeRD) RoundTrip(r *http.Request) (*http.Response, error) {
 	f.n[r.URL.Host]++
 	n, api, host, body, valid := f.n[r.URL.Host], f.api, f.host, f.body, f.valid
 	f.mu.Unlock()
+	if r.URL.Host == "list.example" {
+		if f.list == "" {
+			return nil, errors.New("名单网站连不上")
+		}
+		return mk(200, nil, strings.NewReader(f.list)), nil
+	}
 	if r.URL.Host == "api.real-debrid.com" {
 		f.unres.Add(1)
 		if api != nil {
@@ -410,4 +417,82 @@ func TestSeekingAndConcurrentViewers(t *testing.T) {
 	if len(f.n) != 2 {
 		t.Errorf("客户端离开被误当成服务器故障,用到了 %v", f.n)
 	}
+}
+
+func waitScan(t *testing.T, g *Gateway, want func([]string) bool) []string {
+	t.Helper()
+	var got []string
+	for i := 0; i < 200; i++ {
+		g.mu.Lock()
+		got = append([]string(nil), g.altHosts...)
+		g.mu.Unlock()
+		if want(got) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("备选服务器没有更新,现在是 %v", got)
+	return nil
+}
+
+func TestHostListIsProbedAndFiltered(t *testing.T) {
+	f, g, s := setup(t)
+	g.hostList = "https://list.example/x"
+	f.set(func() {
+		f.list = "generated|1\nfast1-4.download.real-debrid.com|1.1.1.1\nfast2-4.download.real-debrid.com|1.1.1.2\ndead1-4.download.real-debrid.com|1.1.1.3\nevil.example.com|6.6.6.6\nevil.example.com/x.download.real-debrid.com|6.6.6.6\n"
+		f.host = func(h string, _ int) (int, error) {
+			if strings.HasPrefix(h, "dead") || h == "den1-4.download.real-debrid.com" {
+				return 0, errors.New("refused")
+			}
+			return 206, nil
+		}
+	})
+	mustRead(t, f, s, 0, 99)
+	got := waitScan(t, g, func(h []string) bool { return strings.Contains(strings.Join(h, " "), "fast1") })
+	j := strings.Join(got, " ")
+	if !strings.Contains(j, "fast2") || strings.Contains(j, "dead1") || strings.Contains(j, "den1") || strings.Contains(j, "evil") {
+		t.Fatalf("备选不对: %v", got)
+	}
+	f.mu.Lock()
+	for h := range f.n {
+		if strings.Contains(h, "evil") {
+			t.Errorf("连了名单里的外部域名 %s", h)
+		}
+	}
+	f.host = func(h string, _ int) (int, error) { // 只剩名单里新学到的一台能用
+		if h == "fast2-4.download.real-debrid.com" {
+			return 206, nil
+		}
+		return 503, nil
+	}
+	f.mu.Unlock()
+	mustRead(t, f, s, 0, 99)
+}
+
+func TestHostListUnavailableKeepsWorking(t *testing.T) {
+	f, g, s := setup(t)
+	g.hostList = "https://list.example/x"
+	mustRead(t, f, s, 0, 99)
+	waitScan(t, g, func(h []string) bool { return len(h) == 4 }) // 内置 3 台 + RD 分配的那台
+	mustRead(t, f, s, 0, 99)
+}
+
+func TestDeadFileAnswersQuicklyOnRepeat(t *testing.T) {
+	f, _, s := setup(t)
+	f.set(func() { f.api = func() (int, string) { return 503, `{"error":"hoster_unavailable"}` } })
+	get(t, s.URL, film, "bytes=0-99")
+	n, t0 := f.unres.Load(), time.Now()
+	for i := 0; i < 5; i++ {
+		if c, _, _, _ := get(t, s.URL, film, "bytes=0-99"); c != 503 {
+			t.Fatalf("HTTP %d", c)
+		}
+	}
+	if d := time.Since(t0); d > 500*time.Millisecond {
+		t.Errorf("重复读死片还在久等: %v", d)
+	}
+	if f.unres.Load() < n+5 {
+		t.Error("重复读时没有再问云端,等于记了坏标记")
+	}
+	f.set(func() { f.api = nil })
+	mustRead(t, f, s, 0, 99)
 }

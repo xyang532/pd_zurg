@@ -35,6 +35,8 @@ services:
      # - ZURG_USER=
      # - ZURG_PASS=
      # - ZURG_PORT=8800
+    ## 取流网关(见 stream_gateway/):设了端口,文件内容就不再经过 zurg。宿主机上的 zurg_guard 要用就再映射 127.0.0.1:8801:8801
+    # - STREAM_GATEWAY_PORT=8801
       ## Rclone Required Settings
       - RCLONE_MOUNT_NAME=pd_zurg
       ## Rclone Optional Settings - See rclone docs for full list
