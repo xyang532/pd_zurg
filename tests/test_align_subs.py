@@ -63,7 +63,7 @@ class Plex(object):
             self.nid += 1
             t = body.decode("utf-8")
             name, _, lang = q["title"].rsplit(".", 1)[0].rpartition(".")      # 照真 Plex:倒数第二段是语言
-            self.subs.append(dict(id=self.nid, streamType=3, key="k", title=name, codec=q["format"],
+            self.subs.append(dict(id=self.nid, streamType=3, key="k", title=q["title"].rsplit(".", 1)[0], codec=q["format"],
                                   language={"zh": "中文", "eng": "English"}.get(lang),
                                   text=srt([x + 5 for x in G.cue_starts(t)]) if self.mangle else t))
         return 200, {}
@@ -101,7 +101,8 @@ check("先传后删再选中,带版本号和扩展名", [c[0] for c in pl.calls]
       pl.calls[0][2]["title"] == "Some.Film.2020.x264-GRP.zh.srt", pl.calls)
 pl2 = Plex([("The.Rider.2017.chs.eng", "srt", "中文", early)])
 lg = run(pl2, "--apply")
-check("标题以 .eng 结尾的双语字幕(《骑士》):传回去仍是中文、名字不变", [(s["title"], s["language"]) for s in pl2.subs] == [("The.Rider.2017.chs.eng", "中文")], pl2.subs[0]["title"])
+check("标题以 .eng 结尾的双语字幕(《骑士》):传回去仍是中文,再传一次后缀也不会越叠越长", [(s["title"], s["language"]) for s in pl2.subs] == [("The.Rider.2017.chs.eng.zh", "中文")] and
+      G.upload_guard.title_for(pl2.subs[0]["title"], "srt") == "The.Rider.2017.chs.eng.zh.srt", pl2.subs[0]["title"])
 day = os.path.join(TMP, "copies", os.listdir(os.path.join(TMP, "copies"))[0])
 check("旧字幕原文在备份里", set(io.open(os.path.join(day, f), encoding="utf-8", newline="").read() for f in os.listdir(day)) == {early})
 

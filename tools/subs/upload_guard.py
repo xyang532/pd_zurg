@@ -26,12 +26,17 @@ import re
 EXT = re.compile(r"\.(srt|ass|ssa|zh)$", re.I)
 
 
-def title_for(title, fmt):
-    """上传时用的标题:Plex 会显示成原来的名字,语言是中文。"""
-    t = str(title or "subtitle")
+def bare(title):
+    """去掉扩展名和语言后缀的名字。Plex 会把 `.zh` 留在显示名里,按标题找字幕时两边都要先过这一道。"""
+    t = str(title or "")
     while EXT.search(t):
         t = EXT.sub("", t)
-    return "%s.zh.%s" % (t, fmt)
+    return t
+
+
+def title_for(title, fmt):
+    """上传时用的标题:Plex 会标成中文。"""
+    return "%s.zh.%s" % (bare(title) or "subtitle", fmt)
 
 
 # 末条离片尾超过片长的这个比例 = 不是整片字幕。fetch_subs / fix_subs 只认这一份

@@ -231,7 +231,7 @@ def sub_streams(rk):
 def find_ext(rk, title):
     """片上标题为 title 的外挂字幕的 stream id;没有返回 None。"""
     for s in sub_streams(rk):
-        if s.get("key") and str(s.get("title") or "") == title:
+        if s.get("key") and upload_guard.bare(s.get("title")) == upload_guard.bare(title):
             return s["id"]
     return None
 

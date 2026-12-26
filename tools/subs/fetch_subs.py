@@ -510,10 +510,13 @@ def main():
                 alt = md.get("originalTitle") or names[0]
                 queries += ["%s %d" % (alt, int(y) + d) for d in (-1, 1)]
         queries = dedup_queries(queries)
-        seen_ids, cands = set(), []
+        seen_ids, cands, nameless = set(), [], 0
         for q in queries:
             for s in assrt_search(q):
                 sid = s.get("id")
+                if not sid:                      # 偶尔有结果不带编号,查不了详情
+                    nameless += 1
+                    continue
                 vn = str(s.get("videoname") or s.get("native_name") or "")
                 # 条目名常常是垃圾(实测有个条目就叫 "BluRay",里面却装着 79 个正确命名的文件),
                 # 所以条目名**不作否决依据** —— 真正的身份在文件名上,逐个文件再验。
@@ -524,7 +527,7 @@ def main():
         cands.sort(key=lambda x: -x[0])
         head = "%s (%.0f 分)" % (name[:36], dur / 60)
         if not cands:
-            log("NONE", "%s -> assrt 无匹配片名的候选" % head)
+            log("NONE", "%s -> assrt 无匹配片名的候选%s" % (head, "(另有 %d 条结果没带编号,查不了)" % nameless if nameless else ""))
             done += 1
             continue
 
