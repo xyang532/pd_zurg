@@ -98,7 +98,7 @@ class FakePlex(object):
             if self.refuse_upload:
                 return 500, b""
             assert q["title"][0].endswith(".zh.srt"), q["title"][0]
-            self._add(q["title"][0][:-7], body, "upload")
+            self._add(q["title"][0][:-4], body, "upload")     # 照真 Plex:只切掉扩展名,.zh 留在显示名里
             return 200, b""
         if method == "GET" and p == "/library/sections/1/all":
             return 200, {"Metadata": [{"ratingKey": "1", "type": "movie"}]}
@@ -180,7 +180,7 @@ print("\n[5] 上传来的既有字幕被顶掉且搜不回:用存下的原文传
 pl = FakePlex([("Perfect.Days.2023.1080p.WEB-DL.few", FEW)], replace="all",
               existing=[("Perfect.Days.aligned", GOOD, "upload")])
 lg = run(pl, mode="recheck")
-check("原来那条还在,内容一字不差", pl.ext() == ["Perfect.Days.aligned"] and pl.content[pl.streams[-1]["id"]] == GOOD, str(pl.ext()))
+check("原来那条还在,内容一字不差", pl.ext() == ["Perfect.Days.aligned.zh"] and pl.content[pl.streams[-1]["id"]] == GOOD, str(pl.ext()))
 check("不报 LOST", "LOST" not in lg, lg.strip()[-160:])
 pl = FakePlex([("Perfect.Days.2023.1080p.WEB-DL.few", FEW)], replace="all",
               existing=[("Perfect.Days.aligned", GOOD, "upload")])
@@ -271,7 +271,7 @@ for cands, left in (([(WIN, made_for(TALK))], [WIN]), ([(A1, another(1))], ["Wro
     pl = FakePlex(cands, existing=[("Wrong.Episode", another(5), "upload")], replace="all")
     fs.filmref.remember(pl.streams[0]["id"], "wrong", 0.03)
     lg = run(pl)
-    check("片上是 %s" % left, pl.ext() == left, str(pl.ext()))
+    check("片上是 %s,不误报找不回" % left, [fs.upload_guard.bare(t) for t in pl.ext()] == left and "LOST" not in lg, str(pl.ext()))
 folder = os.path.join(os.environ["SUBS_COPIES"], os.listdir(os.environ["SUBS_COPIES"])[0])
 check("错的那份有备份", any("Wrong.Episode" in f for f in os.listdir(folder)), str(os.listdir(folder)))
 pl = FakePlex([(WIN, made_for(TALK))], existing=[("Good.One", made_for(TALK), "upload")])

@@ -166,6 +166,9 @@ check("没传繁体", not any(".cht" in n for n in names))
 check("没传分段", not any(".cd1" in n or ".cd2" in n for n in names))
 check("日志标的是简中", "UPLOAD" in lt and "简中" in lt, lt.strip().splitlines()[-1][:160] if lt else "")
 
+lt = run({"search": [{"fileid": 5, "m_videoname": JAP}], "detail": {}, "files": {}})
+check("结果不带编号:跳过并写明,不说成无匹配文件", UPLOADS == [] and "没带编号" in lt and "无匹配文件" not in lt, lt.strip()[-100:])
+
 print("二、只有 CD1/CD2 分段字幕:不能把半部当整部传")
 lt = run({
     "search": [{"id": 38499, "videoname": TLF, "lang": {"desc": "简"}}],
