@@ -306,6 +306,16 @@ lt = run(dict(CTRL_SCENE, media=[ver(501, "h264", [PGS, EN_ASS])]))
 check("已有的是 ssa(不同格式):照传 srt", [n for n, _ in UPLOADS] == [CTRL + ".chs.srt"],
       str([n for n, _ in UPLOADS]))
 
+print("编码:同一段话按各种编码存,都要解对;不报错但解成天书的不算")
+S_, T_ = "你知道我们为什么要来这里吗,他说的都是对的" * 40, "你知道我們為什麼要來這裡嗎,他說的都是對的" * 40
+for text, enc in ((S_, "utf-8"), (S_, "utf-8-sig"), (S_, "utf-16"), (S_, "gb18030"), (T_, "big5"), (T_, "utf-8"), (T_, "gb18030"),
+                  ("This is English only. " * 40, "utf-8")):
+    got = G.decode(text.encode(enc))
+    check("%s %s" % (text[:6], enc), got[0] == text, "认成 %s" % got[1])
+got = G.decode(T_.encode("big5") + b"\xff\xff" + b"abc")
+check("繁体里夹几个坏字节:照样解对", got[0] is not None and got[0].startswith(T_), got[1])
+check("二进制垃圾:不要", G.decode(bytes(range(128, 256)) * 50)[0] is None or G.looks_chinese(G.decode(bytes(range(128, 256)) * 50)[0]) < 0.1)
+
 print("十二、有真值:跟片子核对着选,时间当场校正好再传")
 import random
 r = random.Random(4)
@@ -369,6 +379,15 @@ check("没找到能对上的:旧的留着", UPLOADS == [] and DELETED == [], str
 G.filmref.remember(77, "ok", 0.8)
 lt = run(dict(one(CTRL + ".chs", timed(TALK, SIMP)), media=[ver(501, "h264", [PGS, ZH_UP])]))
 check("核对过是对的:不碰", UPLOADS == [] and DELETED == [])
+print("十四、只有人声可比、又都对不上(可能是配音版):退回候选互相印证,只用片名对得上的")
+G.filmref.tracks = lambda path, log=None: [("人声", another(9))]
+lt = run(dict(CTRL_SCENE, files={"http://dl/ctrl1": timed(TALK, SIMP)}))
+check("片名对得上:传,日志写明没核对过", len(UPLOADS) == 1 and "没法跟片子核对" in lt, lt.strip()[-140:])
+lt = run(one(OTHER, timed(TALK, SIMP)))
+check("片名也对不上:不传", UPLOADS == [] and "NONE" in lt, lt.strip()[-100:])
+G.filmref.tracks = lambda path, log=None: [("人声", TALK)]
+lt = run(one(OTHER, timed([t - 6 for t in TALK], SIMP)))
+check("人声对得上就是铁证:译名不同也要,并校正", len(UPLOADS) == 1 and "按人声核对" in lt, lt.strip()[-140:])
 G.filmref.tracks = real_tracks
 
 print("五、web() 本身:509 重试、其它错误不重试(2026-10-31 起 assrt 超限回 509,原代码把它吞成 0)")

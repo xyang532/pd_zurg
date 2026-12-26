@@ -251,6 +251,21 @@ pl = FakePlex([(CD1A, made_for([x for x in TALK if x < 3700]))])
 lg = run(pl)
 check("不留", pl.ext() == [] and "NOFIX" in lg, str(pl.ext()))
 
+print("\n[11b] 只有人声可比又对不上(配音版):片名对得上的按旧办法选,对不上的不要")
+fs.filmref.tracks = lambda path, log=None: [("人声", OTHER_TALK)]
+q = random.Random(8)
+OTHER_TALK, x = [], 20.0
+while x < DUR - 300:
+    x += 1.5 + 5 * q.random()
+    OTHER_TALK.append(x)
+pl = FakePlex([(WIN, made_for(TALK)), ("突然之间(2026)", made_for(TALK))])
+lg = run(pl)
+check("选中片名对得上的,写明没核对过", pl.ext() == [WIN] and "没法跟片子核对" in lg, str(pl.ext()) + lg.strip()[-100:])
+pl = FakePlex([("突然之间(2026)", made_for(TALK))])
+lg = run(pl)
+check("片名对不上又没法核对:不要", pl.ext() == [] and "NOFIX" in lg, str(pl.ext()))
+fs.filmref.tracks = lambda path, log=None: [(3, TALK)]
+
 print("\n[12] 现有字幕核对过不是这部片的:当成没有中文去找,找到就换,没找到就原样留着;都先备份")
 for cands, left in (([(WIN, made_for(TALK))], [WIN]), ([(A1, another(1))], ["Wrong.Episode"])):
     pl = FakePlex(cands, existing=[("Wrong.Episode", another(5), "upload")], replace="all")
