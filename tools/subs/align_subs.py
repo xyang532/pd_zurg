@@ -83,12 +83,9 @@ def external(rk, pid):
 def replace(rk, media, part, target, text, new_text):
     """用改写后的字幕换掉 target。返回新流 id;失败返回 None,旧的原样还在。"""
     fmt = "ass" if "Dialogue:" in new_text else "srt"
-    title = str(target.get("title") or "aligned")
-    if not title.lower().endswith((".srt", ".ass", ".ssa")):
-        title += "." + fmt               # Plex 把标题当文件名去扩展名,不补就少一段
     filmref.keep_copy(rk, target, text)
     before = set(str(s["id"]) for s in external(rk, part["id"]))
-    q = {"title": title, "format": fmt}
+    q = {"title": upload_guard.title_for(target.get("title"), fmt), "format": fmt}
     if media.get("id") is not None:
         q["mediaItemID"] = media["id"]   # 不带就落到第一个版本
     st, _ = px("POST", "/library/metadata/%s/subtitles?%s" % (rk, urllib.parse.urlencode(q)),

@@ -417,7 +417,8 @@ def pick_and_upload(rk, head, v, probed):
             log("SKIP", "%s -> 原来那份错的字幕(id=%s)备份不下来,不换" % (head, s["id"]))
             return
         filmref.keep_copy(rk, s, b.decode("utf-8", "replace"))
-    params = {"title": w["name"], "format": sub_ext(w["name"])}
+    fmt = sub_ext(w["name"])
+    params = {"title": upload_guard.title_for(w["name"], fmt), "format": fmt}
     if v["mid"] is not None:
         params["mediaItemID"] = v["mid"]   # 不带就落到第一个版本(upload_guard 第 1 条)
     st3, _ = px("POST", "/library/metadata/%s/subtitles?%s" % (rk, urllib.parse.urlencode(params)),

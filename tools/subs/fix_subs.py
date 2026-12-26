@@ -269,11 +269,10 @@ def ensure(rk, title):
 
 
 def upload(rk, stream, text):
-    """把存下的原文重新传上去。标题补上扩展名,不然 Plex 会把最后一段当扩展名切掉。"""
-    title, fmt = str(stream.get("title") or "restored"), str(stream.get("codec") or "srt")
-    if not title.lower().endswith((".srt", ".ass", ".ssa")):
-        title += "." + fmt
-    px("POST", "/library/metadata/%s/subtitles?%s" % (rk, urllib.parse.urlencode({"title": title, "format": fmt})),
+    """把存下的原文重新传上去。"""
+    fmt = str(stream.get("codec") or "srt")
+    q = {"title": upload_guard.title_for(stream.get("title"), fmt), "format": fmt}
+    px("POST", "/library/metadata/%s/subtitles?%s" % (rk, urllib.parse.urlencode(q)),
        js=False, body=text.encode("utf-8"))
 
 
