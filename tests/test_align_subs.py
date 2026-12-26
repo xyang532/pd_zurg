@@ -62,7 +62,9 @@ class Plex(object):
                 return 500, b""
             self.nid += 1
             t = body.decode("utf-8")
-            self.subs.append(dict(id=self.nid, streamType=3, key="k", title=q["title"], codec=q["format"], language=None,
+            name, _, lang = q["title"].rsplit(".", 1)[0].rpartition(".")      # 照真 Plex:倒数第二段是语言
+            self.subs.append(dict(id=self.nid, streamType=3, key="k", title=name, codec=q["format"],
+                                  language={"zh": "中文", "eng": "English"}.get(lang),
                                   text=srt([x + 5 for x in G.cue_starts(t)]) if self.mangle else t))
         return 200, {}
 
@@ -96,9 +98,12 @@ lg = run(pl, "--apply")
 check("SHIFTED 且复核通过", "SHIFTED" in lg and "复核通过" in lg, lg.strip()[-120:])
 check("只剩新的那条,时间已准", [s["id"] for s in pl.subs] == [501] and max(abs(a - b) for a, b in zip(G.cue_starts(pl.subs[0]["text"]), FILM_TALK)) < 0.05)
 check("先传后删再选中,带版本号和扩展名", [c[0] for c in pl.calls] == ["POST", "DELETE", "PUT"] and pl.calls[0][2]["mediaItemID"] == "9" and
-      pl.calls[0][2]["title"] == "Some.Film.2020.x264-GRP.srt", pl.calls)
+      pl.calls[0][2]["title"] == "Some.Film.2020.x264-GRP.zh.srt", pl.calls)
+pl2 = Plex([("The.Rider.2017.chs.eng", "srt", "中文", early)])
+lg = run(pl2, "--apply")
+check("标题以 .eng 结尾的双语字幕(《骑士》):传回去仍是中文、名字不变", [(s["title"], s["language"]) for s in pl2.subs] == [("The.Rider.2017.chs.eng", "中文")], pl2.subs[0]["title"])
 day = os.path.join(TMP, "copies", os.listdir(os.path.join(TMP, "copies"))[0])
-check("旧字幕原文在备份里", [io.open(os.path.join(day, f), encoding="utf-8", newline="").read() for f in os.listdir(day)] == [early])
+check("旧字幕原文在备份里", set(io.open(os.path.join(day, f), encoding="utf-8", newline="").read() for f in os.listdir(day)) == {early})
 
 print("三、出岔子时")
 pl = Plex([("a", "srt", None, early)], refuse=True)

@@ -97,7 +97,8 @@ class FakePlex(object):
         if method == "POST" and p == "/library/metadata/1/subtitles":
             if self.refuse_upload:
                 return 500, b""
-            self._add(os.path.splitext(q["title"][0])[0], body, "upload")
+            assert q["title"][0].endswith(".zh.srt"), q["title"][0]
+            self._add(q["title"][0][:-7], body, "upload")
             return 200, b""
         if method == "GET" and p == "/library/sections/1/all":
             return 200, {"Metadata": [{"ratingKey": "1", "type": "movie"}]}

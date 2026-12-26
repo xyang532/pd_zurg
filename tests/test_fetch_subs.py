@@ -78,7 +78,9 @@ def fake_px(method, path, body=None, ctype=None, js=True, timeout=180):
                                  "Stream": [{"streamType": 3, "language": "English", "codec": "pgs"}]}]}]}]}
     if method == "POST" and "/subtitles?" in path:
         q = urllib.parse.parse_qs(path.split("?", 1)[1])
-        UPLOADS.append((q.get("title", [""])[0], body))
+        t = q.get("title", [""])[0]
+        assert re.search(r"\.zh\.(srt|ass|ssa)$", t), "上传标题没带语言:%s" % t
+        UPLOADS.append((re.sub(r"\.zh(?=\.\w+$)", "", t), body))
         UPLOAD_MID.append(q.get("mediaItemID", [None])[0])
         return 200, b""
     if method == "GET" and path.startswith("/library/streams/"):
