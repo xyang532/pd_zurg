@@ -6,14 +6,11 @@ fetch_subs —— 从外部中文字幕源(assrt/射手)取字幕,量过时间�
 冷门片很差 —— 实测全库 354 部缺中文字幕的片子里,有 56 部 Plex 一条可用候选都给不出。
 assrt 有 OpenSubtitles 没有的中文压制组字幕(简/繁/双语)。
 
-判据沿用 fix_subs 那套,但因为能**直接下载**候选,不必"挂到 Plex 再拉回来量",快一个数量级:
-  ① 片名 token 重合度 —— 防错片(assrt 也会返回不相干的片子)
-  ② 直接下载后量时间码,多个候选取共识 —— 末条时间的最大簇即真值
-  ③ 语言偏好:双语 > 简中 > 繁中(用户 2026-08-01 定)
-  ④ 赢家用 Plex 的上传接口送进去(POST .../subtitles?title=&format=,只传这两个参数)
-
-**这套只能否掉粗差**(错片/错剪辑版/枪版/帧率漂移),**测不出亚秒级的整体偏移** ——
-末条只挪 300ms 的字幕会照样过闸。真要判定那个,得拿音轨里的说话位置比对。
+选哪份**跟片子本身比**,不是候选之间互相比(filmref + subsync):
+  ① 逐份跟片子核对(自带字幕轨的时刻,没有就用人声),对得上的才要,时间不准的当场校正好再传。
+     片名对不对只决定先看谁 —— 译名不同的(《突如其来》/《突然之间》)也有机会,别的片子过不了核对;
+  ② 真值取不到(音轨解不出来之类):退回旧办法 —— 片名要对得上,末条时间取多份候选的共识。
+语言偏好:双语 > 简中 > 繁中(用户 2026-08-01 定),看内容不看文件名。
 
 默认干跑,--apply 才改。
 """
@@ -21,11 +18,11 @@ import argparse, io, json, os, re, sys, time
 import urllib.request, urllib.parse, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import upload_guard  # noqa: E402  上传前的版本/顶替规矩,和 align_subs 共用
+import filmref, subsync, upload_guard  # noqa: E402
 
-LOG_PATH = os.environ.get("SUBS_LOG", "/log/subs.log")
-KEYS = os.environ.get("SUBS_KEYS", "/config/subs_keys.json")
-SETTINGS = os.environ.get("PD_SETTINGS", "/config/settings.json")
+LOG_PATH = os.environ.get("SUBS_LOG", filmref.BASE + "/log/subs.log")
+KEYS = os.environ.get("SUBS_KEYS", filmref.BASE + "/config/subs_keys.json")
+SETTINGS = os.environ.get("PD_SETTINGS", filmref.BASE + "/config/settings.json")
 MIN_CUES = 100
 TS_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 STOP = {"the", "a", "an", "of", "and", "in", "on", "to", "for", "part", "le", "la"}
@@ -34,6 +31,7 @@ BAD_SRC = re.compile(r"(?<![A-Za-z0-9])(TELESYNC|TS|CAM|HDCAM|HDTS|SCREENER|SCR|
 SUB_EXT = (".srt", ".ass", ".ssa")
 # 分段字幕(给 CD1/CD2 两段片源做的)每份只有半部片。只认 cd/disc 加数字 —— "Part 1"
 # 是片名的一部分(《死亡圣器 上》),不能当分段。
+MAX_UNNAMED = 4          # 片名对不上的文件最多下载几份来核对(下载有速率限制)
 SPLIT_RE = re.compile(r"(?<![A-Za-z0-9])(cd|disc)[\s._-]?\d(?![0-9])", re.I)
 
 ap = argparse.ArgumentParser()
@@ -51,7 +49,7 @@ ap.add_argument("--sections", default="1,2")
 args = ap.parse_args()
 
 CFG = json.load(io.open(SETTINGS, encoding="utf-8"))
-BASE = CFG["Plex server address"]
+BASE = os.environ.get("PLEX_URL", "http://127.0.0.1:32400")
 TOK = os.environ.get("PLEX_TOKEN") or CFG["Plex users"][0][1]
 K = json.load(io.open(KEYS, encoding="utf-8"))
 ASSRT = K["assrt_token"]
@@ -328,51 +326,76 @@ def sub_ext(name):
 
 def need_versions(md):
     """这个条目里**缺中文的版本**。一个版本 = 一个 Media(其下所有 Part 的字幕合起来看)。"""
-    out = []
+    out, state = [], filmref.load_state()
     for i, m in enumerate(md.get("Media") or []):
-        streams, fname = [], ""
+        streams, fname, path = [], "", ""
         for p in m.get("Part") or []:
+            path = path or p.get("file") or ""
             fname = os.path.basename(p.get("file") or "") or fname
             streams += [s for s in (p.get("Stream") or []) if s.get("streamType") == 3]
         # **上传上去的字幕 lang 常是 None**(标题里不带 .zh 之类标记时 Plex 不打语言),只看 is_zh
         # 会认不出自己传的,每跑一轮就重传一份(实测把《X圣治》传成了 3 条)。
         # 外挂且语言未知的一律当"已有",宁可漏补也不制造重复。
-        if any(is_zh(s) or (s.get("key") and not (s.get("language") or "").strip())
-               for s in streams):
+        have = [s for s in streams if is_zh(s) or (s.get("key") and not (s.get("language") or "").strip())]
+        # 核对过、确定不是这部片的不算"已有":找到能对上的就换掉它
+        wrong = [s for s in have if s.get("key") and filmref.recall(s["id"], state) == "wrong"]
+        if len(have) > len(wrong):
             continue
         out.append({"mid": m.get("id"), "idx": i + 1, "codec": m.get("videoCodec") or "?",
                     "dur": (m.get("duration") or md.get("duration") or 0) / 1000.0,
-                    "fname": fname, "streams": streams})
+                    "fname": fname, "streams": streams, "wrong": wrong, "path": path,
+                    "tracks": filmref.tracks(path, log)})
     return out
+
+
+def agreed(head, v, probed):
+    """没有真值时的旧办法:末条时间取候选的共识。返回 (可用的, 日志里怎么说);没有可用的返回 None。"""
+    vdur = v["dur"]
+    pool = [p for p in probed if p["last"] <= vdur + 5]
+    if not pool:
+        log("NONE", "%s -> %d 份可用字幕的末条都超过这个版本的片长 %.0fs" % (head, len(probed), vdur))
+        return None
+    truth, votes = consensus([p["last"] for p in pool])
+    # 末条不得早于片长的 75%(upload_guard 第 3 条),不论几票:残缺的字幕会互相佐证
+    if upload_guard.tail_too_far(vdur, truth):
+        log("NOFIX", "%s -> %d 个候选的末条都在片尾前 %.0fs(%.0f%%),像分段或别的剪辑版,不采用"
+            % (head, votes, vdur - truth, 100.0 * (vdur - truth) / vdur))
+        return None
+    return ([dict(p, gain=0) for p in pool if abs(p["last"] - truth) <= 60.0],
+            "没有真值可核对,%d/%d 份候选一致" % (votes, len(pool)))
+
+
+def matched(p, v):
+    """候选 p 跟版本 v 的片子核对。对得上就返回带校正后文本的一份,对不上返回 None。"""
+    key = "judged%d" % v["idx"]
+    if key not in p:
+        p[key] = None
+        j = filmref.judge(v["path"], p["starts"], log)
+        if j.state in ("ok", "fix"):
+            text, dropped = subsync.rewrite(p["text"], j.fit) if j.state == "fix" else (p["text"], 0)
+            last = max(subsync.cue_starts(text) or [0])
+            if not upload_guard.tail_too_far(v["dur"], last):          # 只有前半部的也能条条对上
+                p[key] = dict(p, text=text, last=last, gain=j.fit.gain, how=j.describe())
+    return p[key]
 
 
 def pick_and_upload(rk, head, v, probed):
     """从这个条目共用的候选里,给版本 v 挑一份并上传到**这个版本**上。"""
-    vdur = v["dur"]
-    pool = [p for p in probed if p["last"] <= vdur + 5]
-    if not pool:
-        log("NONE", "%s -> %d 份可用字幕的末条都超过这个版本的片长 %.0fs"
-            % (head, len(probed), vdur))
-        return
-    truth, votes = consensus([p["last"] for p in pool])
-    agree = [p for p in pool if abs(p["last"] - truth) <= 60.0]
-    if not agree:
-        log("NOFIX", "%s -> %d 个候选彼此不一致" % (head, len(pool)))
-        return
-    # 末条不得早于片长的 75%(upload_guard 第 3 条)。最初只为单候选设:没有佐证可依。
-    # 实测《办公室 S05E21》:片长 33 分(加长版),而唯一候选是 21 分的电视播出版字幕,
-    # 差了 36% —— 共识机制在样本量为 1 时形同虚设,必须有这道兜底。
-    # 现在每部看 6 个条目,两份同样残缺的字幕(别的剪辑版、分段)互相佐证的机会变大,
-    # 所以这道闸不论票数都要过:整部片的字幕末条不可能离片尾超过四分之一。
-    if upload_guard.tail_too_far(vdur, truth):
-        log("NOFIX", "%s -> %d 个候选的末条都在片尾前 %.0fs(%.0f%%),像分段或别的剪辑版,不采用"
-            % (head, votes, vdur - truth, 100.0 * (vdur - truth) / vdur))
-        return
+    if v["tracks"]:
+        agree = [m for m in (matched(p, v) for p in probed) if m]
+        if not agree:
+            log("NOFIX", "%s -> 看了 %d 份字幕,没有一份跟片子对得上" % (head, len(probed)))
+            return
+    else:
+        got = agreed(head, v, probed)
+        if not got:
+            return
+        agree = [dict(p, how=got[1]) for p in got[0]]
     # 上传会静默顶掉这个版本里**同格式**的已有外挂字幕(见 upload_guard)。只在不会顶掉
     # 别人的候选里挑;对得上的全是那个格式,就不传 —— 那条可能是用户自己传的。
     usable, hit = [], []
     for p in agree:
-        h = upload_guard.clobbered(v["streams"], sub_ext(p["name"]))
+        h = upload_guard.clobbered(v["streams"], sub_ext(p["name"]), keep=[s["id"] for s in v["wrong"]])
         if h:
             hit += [s for s in h if s not in hit]
         else:
@@ -381,14 +404,19 @@ def pick_and_upload(rk, head, v, probed):
         log("SKIP", "%s -> %d 份对得上的字幕传上去都会顶掉这个版本已有的同格式外挂字幕(%s),不传"
             % (head, len(agree), upload_guard.describe(hit)))
         return
-    w = max(usable, key=lambda p: (p["rank"], p["n"]))
+    w = max(usable, key=lambda p: (p["rank"], p["gain"] >= subsync.GOOD, p["n"]))
     lang_desc = {3: "双语", 2: "简中", 1: "繁中", 0: "未知"}[w["rank"]]
-    detail = ("%s;%s %d 条,首 %.0fs,末 %.0fs(%d/%d 一致,距片尾 %.0fs,编码 %s)"
-              % (w["name"][:44], lang_desc, w["n"], w["first"], w["last"],
-                 votes, len(pool), vdur - w["last"], w["enc"]))
+    detail = ("%s;%s %d 条;%s;末条距片尾 %.0fs,编码 %s"
+              % (w["name"][:44], lang_desc, w["n"], w["how"], v["dur"] - w["last"], w["enc"]))
     if not args.apply:
         log("PLAN", "%s -> %s" % (head, detail))
         return
+    for s in v["wrong"]:                          # 先存一份再换
+        st, b = px("GET", "/library/streams/%s?download=1" % s["id"], js=False)
+        if st != 200 or not b:
+            log("SKIP", "%s -> 原来那份错的字幕(id=%s)备份不下来,不换" % (head, s["id"]))
+            return
+        filmref.keep_copy(rk, s, b.decode("utf-8", "replace"))
     params = {"title": w["name"], "format": sub_ext(w["name"])}
     if v["mid"] is not None:
         params["mediaItemID"] = v["mid"]   # 不带就落到第一个版本(upload_guard 第 1 条)
@@ -397,7 +425,9 @@ def pick_and_upload(rk, head, v, probed):
     if st3 != 200:
         log("FAIL", "%s -> 上传失败 HTTP %s" % (head, st3))
         return
-    log("UPLOAD", "%s -> %s" % (head, detail))
+    for s in v["wrong"]:
+        px("DELETE", "/library/streams/%s" % s["id"])
+    log("UPLOAD", "%s -> %s%s" % (head, detail, "(换掉了对不上的 %d 份)" % len(v["wrong"]) if v["wrong"] else ""))
 
 
 def main():
@@ -477,8 +507,47 @@ def main():
             done += 1
             continue
 
-        probed, why_fail = [], {}
+        probed, why_fail, unnamed = [], {}, []
+        judged = all(v["tracks"] for v in versions)      # 每个版本都有真值可比,片名就不作否决依据
+
+        def probe(fn, url, vn):
+            """下载一份,够格的放进 probed。返回要不要继续看下去。"""
+            st2, raw = web(url)
+            if st2 != 200 or not raw:
+                k = ("限流" if rate_limited(st2, url) else
+                     "拒绝下载(402)" if st2 == 402 else "下载失败")
+                why_fail[k] = why_fail.get(k, 0) + 1
+                return True
+            txt, enc = decode(raw)
+            if not txt:
+                why_fail["解码失败"] = why_fail.get("解码失败", 0) + 1
+                return True
+            c = cue_times(txt)
+            if len(c) < MIN_CUES:
+                why_fail["条目过少"] = why_fail.get("条目过少", 0) + 1
+                return True
+            # 有真值时不看末条:帧率不同的字幕校正前就是会超出片长
+            if not judged and c[-1] > pdur + 5:
+                why_fail["末条超片长"] = why_fail.get("末条超片长", 0) + 1
+                return True
+            # 语言以内容为准(content_rank)。条目的 lang.desc 和文件名都只用来给条目排序:
+            # 条目写"英 简 繁"却只装一个 .cht.srt(《汉娜姐妹》605590);条目写"简 英"的包里
+            # 装着纯英文 .eng.srt / 不带语言标记的 .srt(《办公室》S07–S09,11 份被当简中传上去)。
+            cr = content_rank(txt, len(c))
+            if not cr:
+                why_fail["内容不是中文"] = why_fail.get("内容不是中文", 0) + 1
+                return True
+            starts = subsync.cue_starts(txt)
+            probed.append({"rank": cr, "name": fn, "vn": vn, "n": len(starts) or len(c), "first": c[0],
+                           "last": c[-1], "text": txt, "enc": enc, "starts": starts})
+            # 最想要的(双语)已经有一份跟每个版本都对得很好,就不再花限额
+            return not (judged and cr == 3 and all(
+                (matched(probed[-1], v) or {"gain": 0})["gain"] >= subsync.GOOD for v in versions))
+
+        more = True
         for rank, vn, sid in cands[:args.probe]:
+            if not more:
+                break
 
             # **先筛后截断**。原来先取前 2 个文件再筛集号,而 13 集的包里 S03E11 是第 11 个,
             # 永远轮不到 —— 76 个 NONE 里很大一部分是这么来的。
@@ -492,36 +561,15 @@ def main():
                     continue
                 # 合集条目(如"哈利波特1-8部合集")里装着多部电影的字幕,逐个文件验片名
                 if not same_film(fn, titles):
+                    unnamed.append((fn, url, vn))
                     continue
                 files.append((fn, url))
             for fn, url in files[:2]:
-                st2, raw = web(url)
-                if st2 != 200 or not raw:
-                    k = ("限流" if rate_limited(st2, url) else
-                         "拒绝下载(402)" if st2 == 402 else "下载失败")
-                    why_fail[k] = why_fail.get(k, 0) + 1
-                    continue
-                txt, enc = decode(raw)
-                if not txt:
-                    why_fail["解码失败"] = why_fail.get("解码失败", 0) + 1
-                    continue
-                c = cue_times(txt)
-                if len(c) < MIN_CUES:
-                    why_fail["条目过少"] = why_fail.get("条目过少", 0) + 1
-                    continue
-                if c[-1] > pdur + 5:
-                    why_fail["末条超片长"] = why_fail.get("末条超片长", 0) + 1
-                    continue
-                # 语言以内容为准(content_rank)。条目的 lang.desc 和文件名都只用来给条目排序:
-                # 条目写"英 简 繁"却只装一个 .cht.srt(《汉娜姐妹》605590);条目写"简 英"的包里
-                # 装着纯英文 .eng.srt / 不带语言标记的 .srt(《办公室》S07–S09,11 份被当简中传上去)。
-                cr = content_rank(txt, len(c))
-                if not cr:
-                    why_fail["内容不是中文"] = why_fail.get("内容不是中文", 0) + 1
-                    continue
-                probed.append({"rank": cr, "name": fn, "vn": vn,
-                               "n": len(c), "first": c[0], "last": c[-1],
-                               "text": txt, "enc": enc})
+                more = more and probe(fn, url, vn)
+        if judged and not any(matched(p, v) for p in probed for v in versions):
+            for fn, url, vn in unnamed[:MAX_UNNAMED]:
+                if not probe(fn, url, vn):
+                    break
         if not probed:
             log("NONE", "%s -> %d 个条目里没有可用文件(%s)"
                 % (head, len(cands),

@@ -16,10 +16,10 @@ ratingKey,判定要片长和片源自带字幕轨,这些都得等 Plex 扫完才
   · 或在 NAS 上跑 `subs_one.py <片名>` —— 同样四步,范围限定到匹配上的条目。
   手动触发一律带 `--recheck`:老片在 align_state.json 里已记"量过了",不强制就直接跳过。
 
-四步,和手动那套完全一样,只是每一步都用 --rk 限定到这一个条目:
-  fix_subs(Plex 源,不耗外部配额)→ fetch_subs(assrt)→ align_subs(对轴)→ fix_select(补选中)
-前两步和第四步在容器里跑(要 /config 和 docker 网络里的 `plex` 主机名),
-第三步在宿主机上跑(要宿主机的 ffmpeg 和挂载盘)。
+每一步都用 --rk 限定到这一个条目,全部在宿主机上跑(要读挂载盘上的片源来核对):
+  align_subs(核对现有的)→ fix_subs(Plex 源,不耗外部配额)→ fetch_subs(assrt)
+  → align_subs(核对新挂上的,时间不准就改写)→ fix_select(补选中)
+第一步是给手动触发用的:现有字幕核对出"不是这部片的",后面两步才会去找替代。
 """
 import io, json, os, re, subprocess, sys, threading, time
 from email.parser import BytesParser
@@ -36,7 +36,6 @@ HOOK_CFG = "/volume1/docker/pd_zurg/config/subs_hook.json"
 LOG_PATH = "/volume1/docker/pd_zurg/log/subs.log"
 SEEN_PATH = "/volume1/docker/pd_zurg/config/subs_hook_seen.json"
 TOOLS = "/volume1/docker/pd_zurg/pd_zurg/tools/subs"
-DOCKER = "/usr/local/bin/docker"
 PLEX_HOST_URL = "http://127.0.0.1:32400"
 PORT = 32499
 
@@ -54,11 +53,6 @@ _cfg = [None]
 # 当前正在处理的条目,空闲时 None。队列深度取不到"在飞的那一个",所以必须单独记 ——
 # 否则报出来的排队数会少一个,而"按了没反应"正是靠这个数字解释的。
 _busy = [None]
-
-
-def docker_cmd():
-    """服务以 root 跑;subs_one.py 可能被普通用户跑 —— 非 root 时走 sudo(docker 已配 nopasswd)。"""
-    return [DOCKER] if os.geteuid() == 0 else ["sudo", "-n", DOCKER]
 
 
 def log(kind, msg):
@@ -164,7 +158,7 @@ def enqueue(rks, recheck, force, why, title):
     ahead = max(0, _q.qsize() - len(rks))
     if busy:
         log("QUEUE", "%s 已排队 —— 正在处理 %s,前面还有约 %d 个。队列是串行的:"
-                     "对轴要读盘(每部约 1 分钟),并行只会互相拖慢" % (title, busy, ahead))
+                     "字幕站有速率限制,并行只会互相拖慢" % (title, busy, ahead))
     elif ahead:
         log("QUEUE", "%s 已排队,前面还有约 %d 个" % (title, ahead))
     else:
@@ -211,16 +205,8 @@ def run(cmd, tag):
         log("WARN", "%s 跑不起来: %s" % (tag, e))
 
 
-# 容器里的脚本会 import 的同目录模块,要跟着一起拷进去
-SHARED = ("upload_guard.py",)
-
-
-def in_container(script, rk, extra=()):
-    d = docker_cmd()
-    for f in (script,) + SHARED:
-        run(d + ["cp", os.path.join(TOOLS, f), "pd_zurg:/tmp/%s" % f], "cp %s" % f)
-    run(d + ["exec", "pd_zurg", "/venv/bin/python3", "/tmp/%s" % script,
-             "--rk", rk, "--apply"] + list(extra), script)
+def step(script, rk, extra=()):
+    run([sys.executable or "/usr/bin/python3", os.path.join(TOOLS, script), "--rk", rk, "--apply"] + list(extra), script)
 
 
 def handle(rk, recheck=False, why="入库"):
@@ -240,16 +226,14 @@ def handle(rk, recheck=False, why="入库"):
     _busy[0] = "%s (rk=%s)" % (name[:40], rk)
     log("NEW", "%s %s (rk=%s) —— 开始配字幕%s"
         % (why, name[:40], rk, "(强制重量)" if recheck else ""))
-    in_container("fix_subs.py", rk, ["--mode", "missing"])
-    in_container("fetch_subs.py", rk)
-    # --limit 按版本(Part)计:多版本条目每个版本的中文都要各对一次轴,写死 1 只会对第一个版本
+    # --limit 按字幕条数计:多版本条目每个版本的中文都要各核对一次
     nparts = sum(len(m.get("Part") or []) for m in md.get("Media") or []) or 1
-    align = ["--rk", rk, "--apply", "--limit", str(nparts)]
-    if recheck:
-        # 老片在 align_state.json 里已记"量过了",不加这个就整部被跳过
-        align.append("--recheck")
-    run(["/usr/bin/python3", os.path.join(TOOLS, "align_subs.py")] + align, "align_subs")
-    in_container("fix_select.py", rk)
+    align = ["--limit", str(4 * nparts)]
+    step("align_subs.py", rk, align + (["--recheck"] if recheck else []))   # 手动触发的连核对过的也重来
+    step("fix_subs.py", rk, ["--mode", "missing"])
+    step("fetch_subs.py", rk)
+    step("align_subs.py", rk, align)
+    step("fix_select.py", rk)
     log("DONE", "%s (rk=%s) 处理完毕" % (name[:40], rk))
 
 

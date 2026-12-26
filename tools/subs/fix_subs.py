@@ -8,8 +8,10 @@ fix_subs —— 自动挑一条**时间轴对得上**的中文字幕挂到 Plex 
 
 做法两步,第二步才是关键:
   ① 按发布名打分挑候选 —— 枪版/CAM 一律拒;分辨率、片源类型对得上的优先;热度只做同分tie-break。
-  ② **挂上去之后把字幕拉回来量时间码**:末条不得超过片长,且距片尾不得太远。不合格就换下一个。
-     只靠名字匹配是猜,量时间码才是证据(实测:好的距片尾 18 秒,枪版差 374 秒)。
+  ② **挂上去之后把字幕拉回来跟片子本身核对**(filmref + subsync,真值是片源自带字幕轨或人声)。对不上就
+     换下一个;对得上但时间不准的先留下,随后由 align_subs 改写到准。片名对不上的排在最后也给
+     机会(译名常常不同),别的片子过不了核对。真值取不到时退回旧办法:
+     片名必须对得上,末条时间取几个候选的共识。
 
 默认干跑,--apply 才改。只在发生变更时写 /log/subs.log。
 """
@@ -17,13 +19,14 @@ import argparse, io, json, os, re, sys, time
 import urllib.request, urllib.parse, urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import upload_guard  # noqa: E402  末条覆盖闸(第 3 条)与 fetch_subs 共用;拷进容器时随脚本一起拷
+import filmref, subsync, upload_guard  # noqa: E402
 
-# 两个路径可用环境变量改指,只为单测能在容器外跑、且不往真日志里写假行
-LOG_PATH = os.environ.get("SUBS_LOG", "/log/subs.log")
-SETTINGS = os.environ.get("PD_SETTINGS", "/config/settings.json")
+# 两个路径可用环境变量改指,只为单测不往真日志里写假行
+LOG_PATH = os.environ.get("SUBS_LOG", filmref.BASE + "/log/subs.log")
+SETTINGS = os.environ.get("PD_SETTINGS", filmref.BASE + "/config/settings.json")
 
 MIN_CUES = 100           # 条目太少不像完整字幕
+MAX_UNNAMED = 3          # 片名对不上的候选最多挂几个来核对
 
 # 枪版类:片长、剪辑点、帧率都和零售版不同,时间轴必然对不上
 BAD_SRC = re.compile(r"(?<![A-Za-z0-9])(TELESYNC|TS|CAM|HDCAM|HDTS|SCREENER|SCR|WORKPRINT|WP)(?![A-Za-z0-9])", re.I)
@@ -45,7 +48,7 @@ ap.add_argument("--sections", default="1,2", help="Plex 分区号,逗号分隔")
 args = ap.parse_args()
 
 CFG = json.load(io.open(SETTINGS, encoding="utf-8"))
-BASE = CFG["Plex server address"]
+BASE = os.environ.get("PLEX_URL", "http://127.0.0.1:32400")
 TOK = os.environ.get("PLEX_TOKEN") or CFG["Plex users"][0][1]
 _logged = [0]
 
@@ -58,9 +61,12 @@ def log(kind, msg):
     print(line.rstrip())
 
 
-def px(method, path, js=True, timeout=180):
+def px(method, path, js=True, timeout=180, body=None):
     u = "%s%s%sX-Plex-Token=%s" % (BASE, path, "&" if "?" in path else "?", TOK)
-    r = urllib.request.Request(u, headers={"Accept": "application/json"} if js else {})
+    h = {"Accept": "application/json"} if js else {}
+    if body is not None:
+        h["Content-Type"] = "text/plain;charset=UTF-8"
+    r = urllib.request.Request(u, data=body, headers=h)
     r.get_method = lambda: method
     try:
         with urllib.request.urlopen(r, timeout=timeout) as resp:
@@ -92,12 +98,28 @@ def cues(text):
     return out
 
 
-def measure(stream_id, duration):
-    """把挂上的字幕拉回来量时间码。返回 (条数, 首条, 末条) 或 None。"""
+def fetch(stream_id):
     st, b = px("GET", "/library/streams/%s?download=1" % stream_id, js=False)
-    if st != 200:
+    return b.decode("utf-8", "replace") if st == 200 and b else ""
+
+
+def against_film(text, path, duration):
+    """跟片子核对。对得上返回 (条数, 首条, 末条, 吻合度, 说明),末条是校正之后的;对不上返回 None。"""
+    c = cues(text)
+    if len(c) < MIN_CUES * 2:
         return None
-    c = cues(b.decode("utf-8", "replace"))
+    j = filmref.judge(path, subsync.cue_starts(text), log)
+    if j.state not in ("ok", "fix"):
+        return None
+    last = j.fit(max(c))
+    if upload_guard.tail_too_far(duration, last):
+        return None                      # 只有前半部的字幕也能条条对上
+    return (len(c) // 2, min(c), last, j.fit.gain, j.describe())
+
+
+def measure(stream_id, duration):
+    """没有真值时:把挂上的字幕拉回来量时间码。返回 (条数, 首条, 末条) 或 None。"""
+    c = cues(fetch(stream_id))
     if len(c) < MIN_CUES * 2:
         return None
     last = max(c)
@@ -246,6 +268,15 @@ def ensure(rk, title):
     return None
 
 
+def upload(rk, stream, text):
+    """把存下的原文重新传上去。标题补上扩展名,不然 Plex 会把最后一段当扩展名切掉。"""
+    title, fmt = str(stream.get("title") or "restored"), str(stream.get("codec") or "srt")
+    if not title.lower().endswith((".srt", ".ass", ".ssa")):
+        title += "." + fmt
+    px("POST", "/library/metadata/%s/subtitles?%s" % (rk, urllib.parse.urlencode({"title": title, "format": fmt})),
+       js=False, body=text.encode("utf-8"))
+
+
 def main():
     done = 0
     keep = set(x for x in args.rk.split(",") if x)
@@ -266,12 +297,13 @@ def main():
         dur = (md.get("duration") or 0) / 1000.0
         if dur <= 0:
             continue
-        subs, res, fname = [], 0, ""
+        subs, res, fname, path = [], 0, "", ""
         for m in md.get("Media") or []:
             res = int(re.sub(r"\D", "", str(m.get("videoResolution") or "0")) or 0) or res
             if str(m.get("videoResolution") or "").lower() == "4k":
                 res = 2160
             for p in m.get("Part") or []:
+                path = path or p.get("file") or ""
                 fname = os.path.basename(p.get("file") or "") or fname
                 subs += [s for s in (p.get("Stream") or []) if s.get("streamType") == 3]
         zsubs = [s for s in subs if is_zh(s)]
@@ -280,6 +312,12 @@ def main():
 
         if embedded:
             continue                                   # 片源自带中文,不动
+        # 核对过、确定不是这部片的不算"已有":当成没有中文去找,找到了就换掉它
+        state = filmref.load_state()
+        if external and args.mode == "missing" and all(filmref.recall(s["id"], state) == "wrong" for s in external):
+            replacing, external = external, []
+        else:
+            replacing = []
         bad_now = any(BAD_SRC.search(str(s.get("title") or "")) for s in external)
         # recheck/all 模式下,已挂的也要重新验一遍(上一版代码会把落选候选留在片上)
         if external and not bad_now and args.mode not in ("recheck", "all"):
@@ -293,18 +331,23 @@ def main():
         cands = sd.get("Stream") or []
         names = [md.get("originalTitle"), md.get("title"), md.get("grandparentTitle"),
                  os.path.splitext(fname)[0]]
-        scored, wrong_film = [], 0
+        tracks = filmref.tracks(path, log)
+        scored, unnamed, wrong_film = [], [], 0
         for s in cands:
             same, ratio = same_film(s.get("title"), [n for n in names if n])
-            if not same:
-                wrong_film += 1
+            wrong_film += not same
+            if not same and not tracks:
                 continue
             sc = score(s.get("title"), res, fname)
             if sc is None:
                 continue
-            scored.append((sc, int(s.get("score") or 0), s))
-        scored.sort(key=lambda x: (-x[0], -x[1]))
+            (scored if same else unnamed).append((sc, int(s.get("score") or 0), s))
+        for x in (scored, unnamed):
+            x.sort(key=lambda x: (-x[0], -x[1]))
+        scored = scored[:args.probe] + unnamed[:MAX_UNNAMED]
+        first_unnamed = len(scored) - len(unnamed[:MAX_UNNAMED])
         why = ("当前是枪版类字幕" if bad_now
+               else "现有的跟片子对不上" if replacing
                else ("复查已挂的" if external else "没有中文字幕"))
         head = "%s (%sp, %s)" % (name[:40], res, why)
         if not scored:
@@ -320,7 +363,13 @@ def main():
         # 既有外挂要**在挂候选之前**量:挂候选会把它顶掉(见 ensure),顶掉之后就量不到了。
         # 找不到替代也要处理"可证伪为错"的既有字幕:末条超出片长 = 铁定不是这个剪辑版,
         # 留着它比没有更糟(用户会以为字幕坏了却不知道为什么)。
-        kept = []
+        kept, texts = [], {}
+        for old_s in external + replacing:
+            texts[old_s["id"]] = fetch(old_s["id"])
+            if texts[old_s["id"]]:
+                filmref.keep_copy(rk, old_s, texts[old_s["id"]])
+        for old_s in replacing:
+            kept.append(old_s)
         for old_s in external:
             if measure(old_s["id"], dur) is None:
                 st0, b0 = px("GET", "/library/streams/%s?download=1" % old_s["id"], js=False)
@@ -334,21 +383,27 @@ def main():
 
         # 先把前几个候选各挂一次量出时间码,再由"共识"决定谁对
         probed = []
-        for sc, dl, s in scored[:args.probe]:
+        for i, (sc, dl, s) in enumerate(scored):
+            if i >= first_unnamed and probed:
+                break                    # 片名对得上的里已经有能用的,不必再试别的
             sid = attach(rk, s)
             if not sid:
                 log("TRY", "%s 挂载没生效" % str(s.get("title"))[:50])
                 continue
-            m = measure(sid, dur)
+            m = against_film(fetch(sid), path, dur) if tracks else measure(sid, dur)
             if m is None:
-                log("TRY", "%s 落选:条目过少或末条超出片长" % str(s.get("title"))[:50])
+                log("TRY", "%s 落选:%s" % (str(s.get("title"))[:50],
+                                         "跟片子对不上" if tracks else "条目过少或末条超出片长"))
                 px("DELETE", "/library/streams/%s" % sid)
                 continue
             probed.append((sc, dl, s, sid, m))
 
         winner = None
         if not probed:
-            log("NOFIX", "%s -> 候选都量不出有效时间码" % head)
+            log("NOFIX", "%s -> %s" % (head, "试了 %d 个候选,没有一个跟片子对得上" % min(len(scored), args.probe + MAX_UNNAMED)
+                                       if tracks else "候选都量不出有效时间码"))
+        elif tracks:
+            winner = max(probed, key=lambda p: (p[4][3] >= subsync.GOOD, p[0], p[4][3], p[1]))
         else:
             truth, votes = consensus([p[4] for p in probed])
             agree = [p for p in probed if abs(p[4][2] - truth) <= 60.0]
@@ -368,7 +423,8 @@ def main():
         if winner is None:
             # 没换成:探测时顶掉的既有字幕要找回来。全部重挂完再查 —— 后挂的可能又顶掉先挂的
             for old_s in kept:
-                ensure(rk, str(old_s.get("title") or ""))
+                if not ensure(rk, str(old_s.get("title") or "")) and texts.get(old_s["id"]):
+                    upload(rk, old_s, texts[old_s["id"]])        # 搜索结果里没有的(上传来的)用存下的原文传回去
             lost = [s for s in kept if not find_ext(rk, str(s.get("title") or ""))]
             if lost:
                 log("LOST", "%s -> 探测候选时顶掉了既有字幕且找不回:%s(搜索结果里没有,"
@@ -384,16 +440,17 @@ def main():
                 log("DROP", "移除原有的 %s" % str(old_s.get("title"))[:56])
         # 赢家可能已被后挂的候选顶掉:核对、缺了重挂,再拉回来量一次 —— 量出来跟探测时
         # 一致才记 FIXED。只凭"流程走完了"就记,会把片上一条不剩写成成功。
-        n, first, last = winner[4]
+        n, first, last = winner[4][:3]
         sid = ensure(rk, wt)
-        m = measure(sid, dur) if sid else None
+        m = (len(cues(fetch(sid))) // 2,) if sid else None
         if m is None or m[0] != n:
             log("LOST", "%s -> 赢家 %s 被后挂的候选顶掉,%s"
                 % (head, wt[:46], "重挂没成功(搜索结果里已没有它)" if not sid
                    else "重挂后量出 %s 条,跟探测时的 %d 条对不上" % (m[0] if m else "不出", n)))
         else:
-            log("FIXED", "%s -> %s;%d 条,首 %.0fs,末 %.0fs(%d/%d 个候选一致,距片尾 %.0fs)"
-                % (head, wt[:46], n, first, last, votes, len(probed), dur - last))
+            log("FIXED", "%s -> %s;%d 条,%s,末条距片尾 %.0fs"
+                % (head, wt[:46], n, winner[4][4] if tracks else
+                   "没有真值可核对,%d/%d 个候选一致" % (votes, len(probed)), dur - last))
         done += 1
     if not _logged[0]:
         print("(无需变更,未写 log)")
