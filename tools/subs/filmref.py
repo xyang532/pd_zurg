@@ -144,7 +144,7 @@ def _loudness(inside, only_centre):
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3000)
     except (OSError, subprocess.TimeoutExpired) as e:
         return [], str(e)[:160]
-    return parse_loudness(p.stdout.decode("utf-8", "replace")), p.stderr.decode("utf-8", "replace").strip()[-160:]
+    return parse_loudness(p.stdout.decode("utf-8", "replace")), " ".join(p.stderr.decode("utf-8", "replace").split())[-160:]
 
 
 def parse_loudness(text):
