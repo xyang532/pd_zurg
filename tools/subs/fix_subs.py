@@ -389,7 +389,9 @@ def main():
             if not sid:
                 log("TRY", "%s 挂载没生效" % str(s.get("title"))[:50])
                 continue
-            m = against_film(fetch(sid), path, dur) if tracks else measure(sid, dur)
+            m = against_film(fetch(sid), path, dur) if tracks else None
+            if m is None and i < first_unnamed and (not tracks or filmref.voice_only(tracks)):
+                m = measure(sid, dur)    # 没法跟片子核对:片名对得上的按旧办法量
             if m is None:
                 log("TRY", "%s 落选:%s" % (str(s.get("title"))[:50],
                                          "跟片子对不上" if tracks else "条目过少或末条超出片长"))
@@ -401,8 +403,8 @@ def main():
         if not probed:
             log("NOFIX", "%s -> %s" % (head, "试了 %d 个候选,没有一个跟片子对得上" % min(len(scored), args.probe + MAX_UNNAMED)
                                        if tracks else "候选都量不出有效时间码"))
-        elif tracks:
-            winner = max(probed, key=lambda p: (p[4][3] >= subsync.GOOD, p[0], p[4][3], p[1]))
+        elif any(len(p[4]) == 5 for p in probed):        # 跟片子核对过、对得上的
+            winner = max((p for p in probed if len(p[4]) == 5), key=lambda p: (p[4][3] >= subsync.GOOD, p[0], p[4][3], p[1]))
         else:
             truth, votes = consensus([p[4] for p in probed])
             agree = [p for p in probed if abs(p[4][2] - truth) <= 60.0]
@@ -448,8 +450,8 @@ def main():
                    else "重挂后量出 %s 条,跟探测时的 %d 条对不上" % (m[0] if m else "不出", n)))
         else:
             log("FIXED", "%s -> %s;%d 条,%s,末条距片尾 %.0fs"
-                % (head, wt[:46], n, winner[4][4] if tracks else
-                   "没有真值可核对,%d/%d 个候选一致" % (votes, len(probed)), dur - last))
+                % (head, wt[:46], n, winner[4][4] if len(winner[4]) == 5 else
+                   "没法跟片子核对,%d/%d 个候选一致" % (votes, len(probed)), dur - last))
         done += 1
     if not _logged[0]:
         print("(无需变更,未写 log)")

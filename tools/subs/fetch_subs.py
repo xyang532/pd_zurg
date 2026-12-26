@@ -9,7 +9,7 @@ assrt 有 OpenSubtitles 没有的中文压制组字幕(简/繁/双语)。
 选哪份**跟片子本身比**,不是候选之间互相比(filmref + subsync):
   ① 逐份跟片子核对(自带字幕轨的时刻,没有就用人声),对得上的才要,时间不准的当场校正好再传。
      片名对不对只决定先看谁 —— 译名不同的(《突如其来》/《突然之间》)也有机会,别的片子过不了核对;
-  ② 真值取不到(音轨解不出来之类):退回旧办法 —— 片名要对得上,末条时间取多份候选的共识。
+  ② 真值取不到,或只有人声而没有一份对得上(可能是配音版):退回旧办法 —— 片名要对得上,末条时间取多份候选的共识。
 语言偏好:双语 > 简中 > 繁中(用户 2026-08-01 定),看内容不看文件名。
 
 默认干跑,--apply 才改。
@@ -171,16 +171,33 @@ def same_film(sub_title, movie_titles):
     return False
 
 
+COMMON = frozenset("的是了我你不在人有他她它这那个们来到说就要会也没好都为和知道想去过看能可以很让给对什么吗吧啊"
+                   "這個們來說會沒為過給對麼嗎讓還后後时時")
+
+
+def looks_chinese(text):
+    """汉字里常用字的占比。正常对白 0.2 以上;编码解错的满篇生僻字,接近 0。"""
+    han = re.findall(u"[\u3400-\u9fff\ue000-\uf8ff]", text)
+    return sum(c in COMMON for c in han) / float(len(han)) if han else 0.0
+
+
 def decode(raw):
-    """中文字幕编码很杂:实测碰到 utf-16、gb18030 也很常见,不能只试 utf-8。"""
-    for enc in ("utf-8-sig", "utf-8", "utf-16", "gb18030", "big5"):
+    """中文字幕编码很杂,utf-16、gb18030、big5 都常见。**不报错不等于解对了**:繁体的 big5 按 gb18030
+    解几乎从不报错,出来的是天书(《办公室》11 集就这么传上去了)。所以全试一遍,取最像中文的。"""
+    best = None
+    for enc in ("utf-8-sig", "utf-16", "gb18030", "big5hkscs"):
         try:
             t = raw.decode(enc)
-            if t.count("�") < 20:
-                return t, enc
-        except Exception:
+        except UnicodeError:
+            if enc == "utf-16":
+                continue
+            t = raw.decode(enc, "replace")           # 个别坏字节不至于整份不要
+        if t.count(u"\ufffd") >= 20:
             continue
-    return None, None
+        s = looks_chinese(t)
+        if best is None or s > best[0] + 0.02:       # 打平时取排在前面的
+            best = (s, t, enc)
+    return best[1:] if best else (None, None)
 
 
 def cue_times(text):
@@ -353,7 +370,8 @@ def agreed(head, v, probed):
     vdur = v["dur"]
     pool = [p for p in probed if p["last"] <= vdur + 5]
     if not pool:
-        log("NONE", "%s -> %d 份可用字幕的末条都超过这个版本的片长 %.0fs" % (head, len(probed), vdur))
+        log("NONE", "%s -> %d 份可用字幕的末条都超过这个版本的片长 %.0fs" % (head, len(probed), vdur) if probed else
+            "%s -> 片名对得上的一份都没有,对不上的又没法核对" % head)
         return None
     truth, votes = consensus([p["last"] for p in pool])
     # 末条不得早于片长的 75%(upload_guard 第 3 条),不论几票:残缺的字幕会互相佐证
@@ -362,7 +380,7 @@ def agreed(head, v, probed):
             % (head, votes, vdur - truth, 100.0 * (vdur - truth) / vdur))
         return None
     return ([dict(p, gain=0) for p in pool if abs(p["last"] - truth) <= 60.0],
-            "没有真值可核对,%d/%d 份候选一致" % (votes, len(pool)))
+            "没法跟片子核对,%d/%d 份候选一致" % (votes, len(pool)))
 
 
 def matched(p, v):
@@ -383,11 +401,13 @@ def pick_and_upload(rk, head, v, probed):
     """从这个条目共用的候选里,给版本 v 挑一份并上传到**这个版本**上。"""
     if v["tracks"]:
         agree = [m for m in (matched(p, v) for p in probed) if m]
-        if not agree:
+        if not agree and not filmref.voice_only(v["tracks"]):
             log("NOFIX", "%s -> 看了 %d 份字幕,没有一份跟片子对得上" % (head, len(probed)))
             return
     else:
-        got = agreed(head, v, probed)
+        agree = []
+    if not agree:
+        got = agreed(head, v, [p for p in probed if p["named"]])
         if not got:
             return
         agree = [dict(p, how=got[1]) for p in got[0]]
@@ -511,7 +531,7 @@ def main():
         probed, why_fail, unnamed = [], {}, []
         judged = all(v["tracks"] for v in versions)      # 每个版本都有真值可比,片名就不作否决依据
 
-        def probe(fn, url, vn):
+        def probe(fn, url, vn, named=True):
             """下载一份,够格的放进 probed。返回要不要继续看下去。"""
             st2, raw = web(url)
             if st2 != 200 or not raw:
@@ -540,7 +560,7 @@ def main():
                 return True
             starts = subsync.cue_starts(txt)
             probed.append({"rank": cr, "name": fn, "vn": vn, "n": len(starts) or len(c), "first": c[0],
-                           "last": c[-1], "text": txt, "enc": enc, "starts": starts})
+                           "last": c[-1], "text": txt, "enc": enc, "starts": starts, "named": named})
             # 最想要的(双语)已经有一份跟每个版本都对得很好,就不再花限额
             return not (judged and cr == 3 and all(
                 (matched(probed[-1], v) or {"gain": 0})["gain"] >= subsync.GOOD for v in versions))
@@ -569,7 +589,7 @@ def main():
                 more = more and probe(fn, url, vn)
         if judged and not any(matched(p, v) for p in probed for v in versions):
             for fn, url, vn in unnamed[:MAX_UNNAMED]:
-                if not probe(fn, url, vn):
+                if not probe(fn, url, vn, named=False):
                     break
         if not probed:
             log("NONE", "%s -> %d 个条目里没有可用文件(%s)"

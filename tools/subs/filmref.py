@@ -4,7 +4,9 @@
 真值有两个来源,按顺序用:
   1. 片源自带字幕轨的时刻,从 MKV 索引里读,几秒钟;
   2. 没有这样的轨(或索引里没写):解出音轨,取**每次开口说话**的时刻。要读完整个文件,几十秒到
-     几分钟,所以存下来。12-25 拿 8 部两样都有的片子比过,算出的偏移相差都不超过 0.3 秒。
+     几分钟,所以存下来。12-25 拿 13 部两样都有的片子比过,算出的偏移中位相差不超过 0.31 秒。
+     **人声只能证明对得上,不能证明对不上**:配音版的说话时间跟原片台词本来就不一致。《突如其来》的
+     片源是博彩网站换过配音的,五种语言的字幕彼此完全一致、跟画面也对得上,跟人声却毫无关系。
 
 fix_subs / fetch_subs / align_subs 都从这里拿真值、查记录。全部跑在宿主机上(要读挂载盘)。
 """
@@ -80,9 +82,16 @@ def judge(plex_file, times, log=None, confirm=False):
     if v.track != "人声" and len(times) >= subsync.MIN_CUES and os.path.exists(path) \
             and (v.state == "unknown" or (confirm and v.state == "wrong")):
         w = subsync.judge(times, _spoken(plex_file, path, log))
-        if w.state in ("ok", "fix") or (v.state == "unknown" and w.state != "unknown"):
-            return w
+        if w.state in ("ok", "fix") or v.state == "unknown":
+            v = w
+    if v.track == "人声" and v.state == "wrong":
+        v.state = "unknown"
     return v
+
+
+def voice_only(found):
+    """真值只有人声:候选都对不上时不能一概否掉,要退回旧办法。"""
+    return bool(found) and all(source == "人声" for source, _ in found)
 
 
 def pick(found):

@@ -16,7 +16,7 @@ import re
 NTSC = 24000 / 1001.0
 RATES = (1.0, 24 / NTSC, NTSC / 24, 25 / 24.0, 24 / 25.0, 25 / NTSC, NTSC / 25)
 MAX_SHIFT = 120.0        # 搜索范围 ±秒
-WIDE_SHIFT = 900.0       # 常规范围对不上时再试的大范围:加长版比院线版能多出十来分钟
+WIDE_SHIFT = 1800.0      # 常规范围对不上时再试的大范围:《美国往事》加长版到片尾累计多出 20 多分钟
 STEP = 0.1               # 偏移的格子
 BLOCK = 30               # 每多少条字幕投一次票
 PEAKS = 6                # 每一块留几个候选偏移
@@ -308,7 +308,7 @@ def rewrite(text, f):
 
 
 class Verdict(object):
-    """state: ok 本来就对 / fix 按 fit 改写就对 / wrong 不是这部片(或这个剪辑版)的 / unknown 没有参照"""
+    """state: ok 本来就对 / fix 按 fit 改写就对 / wrong 不是这部片(或这个剪辑版)的 / unknown 没法断定"""
 
     def __init__(self, state, fit_=None, track=None):
         self.state, self.fit, self.track = state, fit_, track
@@ -317,6 +317,8 @@ class Verdict(object):
         f = self.fit
         if f is None:
             return "没有可比对的真值"
+        if self.state == "unknown":
+            return "跟人声对不上(吻合度只有 %.0f%%),也可能是片源的声音被换成了配音" % (f.gain * 100)
         if self.state == "wrong":
             return "%s跟片源对不上(吻合度只有 %.0f%%)" % ("按人声核对," if self.track == "人声" else "", f.gain * 100)
         what = []
