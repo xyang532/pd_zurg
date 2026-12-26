@@ -23,7 +23,7 @@ hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
 
 # 一次手动补齐超过这个数,先让人确认 —— `--rk` 打错、或片名子串太宽(比如一个"的")
-# 会一口气动掉半个库,而每部都要读两个 300 秒窗口。
+# 会一口气动掉半个库。
 MAX_AUTO = 12
 
 
@@ -119,8 +119,7 @@ def main():
     for rk, name in uniq:
         print("  rk=%-6s %s" % (rk, name))
     if len(uniq) > MAX_AUTO and not a.yes:
-        print("\n超过 %d 个了。每部要读两个 300 秒窗口(约 90 秒 / 2.4GB),"
-              "确认无误请加 --yes,或把片名写得更具体。" % MAX_AUTO)
+        print("\n超过 %d 个了。确认无误请加 --yes,或把片名写得更具体。" % MAX_AUTO)
         return 2
     if a.dry:
         print("\n--dry,到此为止。")
@@ -136,7 +135,7 @@ def main():
         hook.handle(rk, recheck=not a.no_recheck, why="手动")
         show_subs("改后", subs_of(rk))
         # 四个工具都往同一个 subs.log 写,把这轮新增的行打出来 —— ALIGNED / SHIFTED /
-        # NOREF / UNSURE 这些判词只在那里,不打出来等于让人自己去翻日志
+        # WRONG / NOREF 这些判词只在那里,不打出来等于让人自己去翻日志
         try:
             with io.open(hook.LOG_PATH, encoding="utf-8", errors="replace") as f:
                 f.seek(size)

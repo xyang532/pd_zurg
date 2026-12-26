@@ -38,12 +38,13 @@ def fmt_family(fmt):
 def clobbered(streams, fmt, keep=None):
     """往这个版本传 fmt 格式的字幕,会被 Plex 顺带顶掉的已有外挂字幕流。
 
-    streams:该版本(Media 下所有 Part)的 Stream 列表;keep:本来就打算替换掉的那条的 id
+    streams:该版本(Media 下所有 Part)的 Stream 列表;keep:本来就打算替换掉的那条(或几条)的 id
     (对轴改写后回传时,旧的那条被顶掉正是目的)。"""
     fam = fmt_family(fmt)
+    keep = set(str(k) for k in (keep if isinstance(keep, (list, tuple, set)) else [keep]))
     return [s for s in streams
             if s.get("streamType") == 3 and s.get("key")
-            and str(s.get("id")) != str(keep) and fmt_family(s.get("codec")) == fam]
+            and str(s.get("id")) not in keep and fmt_family(s.get("codec")) == fam]
 
 
 def describe(streams):

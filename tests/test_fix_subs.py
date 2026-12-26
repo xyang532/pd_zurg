@@ -26,6 +26,7 @@ SET = os.path.join(TMP, "settings.json")
 with io.open(SET, "w", encoding="utf-8") as f:
     f.write(json.dumps({"Plex server address": "http://fake", "Plex users": [["u", "tok"]]}))
 os.environ["SUBS_LOG"], os.environ["PD_SETTINGS"] = LOG, SET
+os.environ["SUBS_STATE"], os.environ["SUBS_COPIES"] = os.path.join(TMP, "state.json"), os.path.join(TMP, "copies")
 sys.argv = ["fix_subs.py", "--apply", "--rk", "1", "--mode", "missing", "--sections", "1"]
 spec = importlib.util.spec_from_file_location("fs", TARGET)
 fs = importlib.util.module_from_spec(spec)
@@ -73,6 +74,7 @@ class FakePlex(object):
         self.drop = set(drop_after_first_search)
         self.streams, self.content, self.keys = [], {}, {}
         self.nid, self.searches, self.puts = 40000, 0, 0
+        self.refuse_upload = False
         for title, body, via in existing:
             self._add(title, body, via)
 
@@ -89,9 +91,14 @@ class FakePlex(object):
     def ext(self):
         return [s["title"] for s in self.streams if s.get("key")]
 
-    def __call__(self, method, path, js=True, timeout=180):
+    def __call__(self, method, path, js=True, timeout=180, body=None):
         p, _, qs = path.partition("?")
         q = urllib.parse.parse_qs(qs)
+        if method == "POST" and p == "/library/metadata/1/subtitles":
+            if self.refuse_upload:
+                return 500, b""
+            self._add(os.path.splitext(q["title"][0])[0], body, "upload")
+            return 200, b""
         if method == "GET" and p == "/library/sections/1/all":
             return 200, {"Metadata": [{"ratingKey": "1", "type": "movie"}]}
         if method == "GET" and p == "/library/metadata/1":
@@ -168,9 +175,15 @@ check("既有字幕还在", pl.ext() == [JUNK], str(pl.ext()))
 check("记 NOFIX", "NOFIX" in lg)
 check("不报 LOST", "LOST" not in lg)
 
-print("\n[5] 上传来的既有字幕被顶掉且搜不回:必须报 LOST,不能静默")
+print("\n[5] 上传来的既有字幕被顶掉且搜不回:用存下的原文传回去;传不上才报 LOST")
 pl = FakePlex([("Perfect.Days.2023.1080p.WEB-DL.few", FEW)], replace="all",
               existing=[("Perfect.Days.aligned", GOOD, "upload")])
+lg = run(pl, mode="recheck")
+check("原来那条还在,内容一字不差", pl.ext() == ["Perfect.Days.aligned"] and pl.content[pl.streams[-1]["id"]] == GOOD, str(pl.ext()))
+check("不报 LOST", "LOST" not in lg, lg.strip()[-160:])
+pl = FakePlex([("Perfect.Days.2023.1080p.WEB-DL.few", FEW)], replace="all",
+              existing=[("Perfect.Days.aligned", GOOD, "upload")])
+pl.refuse_upload = True
 lg = run(pl, mode="recheck")
 check("报 LOST", "LOST" in lg, lg.strip()[-160:])
 
@@ -195,6 +208,60 @@ lg = run(pl)
 check("片上不留任何候选", pl.ext() == [], str(pl.ext()))
 check("记 NOFIX 且说明是覆盖不够", "NOFIX" in lg and u"片尾前" in lg, lg.strip()[-160:])
 check("不记 FIXED", "FIXED" not in lg)
+
+import random
+r = random.Random(4)
+TALK, t = [], 30.0
+while t < DUR - 400:
+    t += 1.5 + 5 * r.random()
+    TALK.append(t)
+
+
+def made_for(talk, shift=0.0):
+    return "".join("%d\n%s --> %s\n台词\n\n" % (i + 1, ts(x + shift), ts(x + shift + 1)) for i, x in enumerate(talk)).encode("utf-8")
+
+
+def another(seed):
+    q, x, out = random.Random(seed), 20.0, []
+    while x < DUR - 300:
+        x += 1.5 + 5 * q.random()
+        out.append(x)
+    return made_for(out)
+
+
+print("\n[9] 有真值:候选之间一致也没用,要跟片子对得上;时间差 20 秒的可以要(随后由 align_subs 改准)")
+fs.filmref.tracks = lambda path, log=None: [(3, TALK)]
+A1, A2 = "Perfect.Days.2023.1080p.BluRay.x264-A.chs", "Perfect.Days.2023.1080p.BluRay.x264-B.chs"
+pl = FakePlex([(A1, another(1)), (A2, another(2)), (LOSE, made_for(TALK[::2] + TALK[1::3], -20))])
+lg = run(pl)
+check("选中唯一对得上的那份", pl.ext() == [LOSE], str(pl.ext()))
+check("记 FIXED 并写明吻合度和偏移", "FIXED" in lg and "吻合度" in lg and "+20.0" in lg, lg.strip()[-160:])
+
+print("\n[10] 片名对不上的也核对(《突如其来》的候选叫《突然之间》);别的片子过不了")
+pl = FakePlex([("Scent.of.a.Woman.1992.BluRay.720p.x264-CHD.Chs", another(3)), ("突然之间(2026)", made_for(TALK))])
+lg = run(pl)
+check("选中译名不同的那份", pl.ext() == ["突然之间(2026)"], str(pl.ext()))
+pl = FakePlex([("Scent.of.a.Woman.1992.BluRay.720p.x264-CHD.Chs", another(3))])
+lg = run(pl)
+check("全是别的片子:一份不留,记 NOFIX", pl.ext() == [] and "NOFIX" in lg, lg.strip()[-120:])
+
+print("\n[11] 只有前半部的字幕条条都对得上,也不要")
+pl = FakePlex([(CD1A, made_for([x for x in TALK if x < 3700]))])
+lg = run(pl)
+check("不留", pl.ext() == [] and "NOFIX" in lg, str(pl.ext()))
+
+print("\n[12] 现有字幕核对过不是这部片的:当成没有中文去找,找到就换,没找到就原样留着;都先备份")
+for cands, left in (([(WIN, made_for(TALK))], [WIN]), ([(A1, another(1))], ["Wrong.Episode"])):
+    pl = FakePlex(cands, existing=[("Wrong.Episode", another(5), "upload")], replace="all")
+    fs.filmref.remember(pl.streams[0]["id"], "wrong", 0.03)
+    lg = run(pl)
+    check("片上是 %s" % left, pl.ext() == left, str(pl.ext()))
+folder = os.path.join(os.environ["SUBS_COPIES"], os.listdir(os.environ["SUBS_COPIES"])[0])
+check("错的那份有备份", any("Wrong.Episode" in f for f in os.listdir(folder)), str(os.listdir(folder)))
+pl = FakePlex([(WIN, made_for(TALK))], existing=[("Good.One", made_for(TALK), "upload")])
+fs.filmref.remember(pl.streams[0]["id"], "ok", 0.9)      # 假 Plex 的编号会从头数,别沾上前一个场景的记录
+lg = run(pl)
+check("没判过错的既有字幕不碰", pl.ext() == ["Good.One"] and pl.puts == 0, str(pl.ext()))
 
 print("\n%s" % ("全部通过" if not fails else "失败 %d 项: %s" % (len(fails), fails)))
 sys.exit(1 if fails else 0)

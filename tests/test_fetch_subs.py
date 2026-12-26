@@ -30,6 +30,7 @@ io.open(SET, "w", encoding="utf-8").write(
     json.dumps({"Plex server address": "http://fake", "Plex users": [["u", "tok"]]}))
 io.open(KEYS, "w", encoding="utf-8").write(json.dumps({"assrt_token": "t"}))
 os.environ["SUBS_LOG"], os.environ["PD_SETTINGS"], os.environ["SUBS_KEYS"] = LOG, SET, KEYS
+os.environ["SUBS_STATE"], os.environ["SUBS_COPIES"] = os.path.join(TMP, "state.json"), os.path.join(TMP, "copies")
 sys.argv = ["fetch_subs.py", "--apply", "--rk", "1", "--sections", "1"]
 spec = importlib.util.spec_from_file_location("fetch_subs_ut", TARGET)
 G = importlib.util.module_from_spec(spec)
@@ -59,6 +60,7 @@ def srt(n, last, line):
 
 W = {}   # 当前场景:search 返回的条目、各条目详情、各下载地址的字节
 UPLOADS = []
+DELETED = []
 UPLOAD_MID = []   # 每次上传带的 mediaItemID(没带记 None)
 QUERIES = []   # 本场景发出的 assrt 搜索词
 HANNAH_FILE = ("/rclone/pd_zurg/movies/Hannah.and.Her.Sisters.1986.1080p."
@@ -79,6 +81,11 @@ def fake_px(method, path, body=None, ctype=None, js=True, timeout=180):
         UPLOADS.append((q.get("title", [""])[0], body))
         UPLOAD_MID.append(q.get("mediaItemID", [None])[0])
         return 200, b""
+    if method == "GET" and path.startswith("/library/streams/"):
+        return 200, "旧字幕原文".encode("utf-8")
+    if method == "DELETE" and path.startswith("/library/streams/"):
+        DELETED.append(path.rsplit("/", 1)[1])
+        return 200, {}
     return 404, {}
 
 
@@ -114,6 +121,7 @@ def run(scene):
     W.clear()
     W.update(scene)
     del UPLOADS[:]
+    del DELETED[:]
     del UPLOAD_MID[:]
     del QUERIES[:]
     if os.path.exists(LOG):
@@ -295,6 +303,71 @@ EN_ASS = dict(EN_MNT, codec="ssa", id=89, key="/library/streams/89")
 lt = run(dict(CTRL_SCENE, media=[ver(501, "h264", [PGS, EN_ASS])]))
 check("已有的是 ssa(不同格式):照传 srt", [n for n, _ in UPLOADS] == [CTRL + ".chs.srt"],
       str([n for n, _ in UPLOADS]))
+
+print("十二、有真值:跟片子核对着选,时间当场校正好再传")
+import random
+r = random.Random(4)
+TALK, x = [], 30.0
+while x < DUR - 300:
+    x += 1.5 + 5 * r.random()
+    TALK.append(x)
+
+
+def timed(times, line):
+    def ts(v):
+        v = int(round(v * 1000))
+        return "%02d:%02d:%02d,%03d" % (v // 3600000, v // 60000 % 60, v // 1000 % 60, v % 1000)
+    return "\n".join("%d\n%s --> %s\n%s\n" % (i + 1, ts(t), ts(t + 1), line) for i, t in enumerate(times)).encode("utf-8")
+
+
+def another(seed):
+    q, t, out = random.Random(seed), 20.0, []
+    while t < DUR - 250:
+        t += 1.5 + 5 * q.random()
+        out.append(t)
+    return out
+
+
+real_tracks = G.filmref.tracks
+G.filmref.tracks = lambda path, log=None: [(3, TALK)]
+PAL = 25 / (24000 / 1001.0)
+OTHER = "Quite.A.Different.Name.2026.chs"
+three = {
+    "search": [{"id": 1, "videoname": A, "lang": {"desc": "简"}}, {"id": 2, "videoname": B, "lang": {"desc": "简"}},
+               {"id": 3, "videoname": JAP, "lang": {"desc": "简"}}],
+    "detail": {1: {"filename": A + ".srt", "url": "http://dl/a", "filelist": []},
+               2: {"filename": B + ".srt", "url": "http://dl/b", "filelist": []},
+               3: {"filename": JAP + ".srt", "url": "http://dl/c", "filelist": []}},
+    "files": {"http://dl/a": timed(another(1), SIMP), "http://dl/b": timed(another(1), SIMP),
+              "http://dl/c": timed([t * PAL + 9 for t in TALK], SIMP)}}
+lt = run(three)
+check("两份互相一致的别片字幕落选,选中按 25 帧做的那份", [n for n, _ in UPLOADS] == [JAP + ".srt"], str([n for n, _ in UPLOADS]))
+got = G.subsync.cue_starts(UPLOADS[0][1].decode("utf-8")) if UPLOADS else [0]
+check("传上去的已经校正好(末条原本超出片长 200 多秒)", len(got) == len(TALK) and max(abs(a - b) for a, b in zip(got, TALK)) < 0.1,
+      "%.1f vs %.1f" % (got[-1], TALK[-1]))
+check("日志写明帧率比和吻合度", "UPLOAD" in lt and "帧率比" in lt and "吻合度" in lt, lt.strip()[-160:])
+one = lambda name, body: {"search": [{"id": 1, "videoname": name, "lang": {"desc": "简"}}],
+                          "detail": {1: {"filename": name + ".srt", "url": "http://dl/a", "filelist": []}},
+                          "files": {"http://dl/a": body}}
+lt = run(one(OTHER, timed(TALK, SIMP)))
+check("片名对不上但时间对得上:要", [n for n, _ in UPLOADS] == [OTHER + ".srt"], lt.strip()[-140:])
+lt = run(one(CTRL + ".chs", timed(another(7), SIMP)))
+check("片名对得上但不是这部片:不传,记 NOFIX", UPLOADS == [] and "没有一份跟片子对得上" in lt, lt.strip()[-140:])
+lt = run(one(CTRL + ".chs", timed([t for t in TALK if t < DUR * 0.5], SIMP)))
+check("只有前半部:不传", UPLOADS == [] and "NOFIX" in lt, lt.strip()[-140:])
+
+print("十三、现有字幕核对过不是这部片的:先备份再换掉;没核对过的不碰")
+G.filmref.remember(77, "wrong", 0.03)
+lt = run(dict(one(CTRL + ".chs", timed(TALK, SIMP)), media=[ver(501, "h264", [PGS, ZH_UP])]))
+check("传了新的、删了旧的", len(UPLOADS) == 1 and DELETED == ["77"] and "换掉了对不上的 1 份" in lt, lt.strip()[-140:])
+day = os.path.join(os.environ["SUBS_COPIES"], os.listdir(os.environ["SUBS_COPIES"])[0])
+check("旧的有备份", [io.open(os.path.join(day, f), encoding="utf-8").read() for f in os.listdir(day)] == ["旧字幕原文"])
+lt = run(dict(one(CTRL + ".chs", timed(another(7), SIMP)), media=[ver(501, "h264", [PGS, ZH_UP])]))
+check("没找到能对上的:旧的留着", UPLOADS == [] and DELETED == [], str(DELETED))
+G.filmref.remember(77, "ok", 0.8)
+lt = run(dict(one(CTRL + ".chs", timed(TALK, SIMP)), media=[ver(501, "h264", [PGS, ZH_UP])]))
+check("核对过是对的:不碰", UPLOADS == [] and DELETED == [])
+G.filmref.tracks = real_tracks
 
 print("五、web() 本身:509 重试、其它错误不重试(2026-10-31 起 assrt 超限回 509,原代码把它吞成 0)")
 import urllib.error as UE

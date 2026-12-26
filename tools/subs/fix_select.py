@@ -7,8 +7,8 @@ RK = set()
 for i, a in enumerate(sys.argv):
     if a == "--rk" and i + 1 < len(sys.argv):
         RK = set(x for x in sys.argv[i + 1].split(",") if x)
-cfg = json.load(io.open("/config/settings.json", encoding="utf-8"))
-BASE = cfg["Plex server address"]; TOK = os.environ.get("PLEX_TOKEN") or cfg["Plex users"][0][1]
+cfg = json.load(io.open(os.environ.get("PD_SETTINGS", "/volume1/docker/pd_zurg/config/settings.json"), encoding="utf-8"))
+BASE = os.environ.get("PLEX_URL", "http://127.0.0.1:32400"); TOK = os.environ.get("PLEX_TOKEN") or cfg["Plex users"][0][1]
 
 
 def px(m, p):
